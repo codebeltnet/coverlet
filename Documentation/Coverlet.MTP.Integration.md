@@ -126,7 +126,7 @@ When using command line options **without** a configuration file, the following 
 
 **Dynamic Exclude Filters (Dependency Discovery):**
 
-When neither `--coverlet-exclude` nor a configuration file supplies exclusions, Coverlet.MTP also discovers managed runtime assemblies from non-project libraries in the `*.deps.json` files next to the test module, including RID-specific runtime assets. Assemblies already loaded in the controller process are also excluded, except for the test assembly itself.
+When neither `--coverlet-exclude` nor a configuration file supplies exclusions, Coverlet.MTP also discovers managed runtime assemblies from non-project libraries in the `*.deps.json` files next to the test module, including RID-specific runtime assets. When the SDK does not emit `*.deps.json` (for example on .NET Framework targets), `Codebelt.Coverlet.MTP` emits a build-time dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) listing the exact managed assembly names of non-project copy-local references while preserving all direct and transitive project references. Assemblies already loaded in the controller process are also excluded, except for the test assembly itself.
 
 Generated filters match exact assembly names, such as `[Example.Testing.Infrastructure]*`. Package IDs are resolved to their runtime assembly filenames instead of being generalized into namespace wildcards. A project assembly sharing a dependency's name prefix remains eligible for coverage. User-specified wildcard filters retain their normal matching behavior.
 

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Emit a build-time dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) when the SDK does not generate `deps.json` (such as on .NET Framework), and read it alongside `*.deps.json` in `ProcessAssemblyHelper`, preventing external copy-local dependencies with embedded or adjacent PDBs (such as `xunit.v3.assert`, `Microsoft.TestPlatform.CoreUtilities`, and `Microsoft.TestPlatform.PlatformAbstractions`) from contaminating .NET Framework coverage reports while preserving all direct and transitive project references.
+
 ## [11.0.0] - 2026-11-10
 
 This major release adds .NET 11 support, removes the dedicated .NET 9 target, and incorporates upstream improvements to branch coverage and local-function instrumentation. MTP package-validation tests also prepare their own Codebelt.Coverlet.MTP package during local builds, including Visual Studio Test Explorer runs.

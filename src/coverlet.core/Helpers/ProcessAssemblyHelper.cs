@@ -79,6 +79,51 @@ namespace Coverlet.Core.Helpers
         }
       }
 
+      // Also read build-time dependency exclusions emitted when deps.json is not generated
+      // (for example on .NET Framework), scoped to this test assembly.
+      const string dependencyManifestPrefix = "CoverletDependencyExclusions_";
+      foreach (string dependencyFile in Directory.EnumerateFiles(testModuleDirectory, $"{dependencyManifestPrefix}*"))
+      {
+        string fileName = Path.GetFileName(dependencyFile);
+        if (!fileName.StartsWith(dependencyManifestPrefix, StringComparison.OrdinalIgnoreCase))
+          continue;
+
+        string targetAssembly = fileName.Substring(dependencyManifestPrefix.Length);
+        if (!targetAssembly.Equals(testAssemblyName, StringComparison.OrdinalIgnoreCase))
+          continue;
+
+        try
+        {
+          foreach (string rawLine in File.ReadLines(dependencyFile))
+          {
+            string entry = rawLine.Trim();
+            if (string.IsNullOrWhiteSpace(entry))
+              continue;
+
+            string extension = Path.GetExtension(entry);
+            if (extension.Equals(".dll", StringComparison.OrdinalIgnoreCase) ||
+                extension.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+              entry = Path.GetFileNameWithoutExtension(entry);
+            }
+
+            if (string.IsNullOrWhiteSpace(entry) ||
+                entry.Equals("_", StringComparison.Ordinal) ||
+                entry.Equals("_._", StringComparison.Ordinal) ||
+                entry.Equals(testAssemblyName, StringComparison.OrdinalIgnoreCase))
+            {
+              continue;
+            }
+
+            names.Add(entry);
+          }
+        }
+        catch (Exception)
+        {
+          // Best-effort; a corrupt or unreadable dependency manifest is not fatal.
+        }
+      }
+
       // The SDK can also list a project executable's DLL in a separate reference entry.
       // Its project identity takes precedence over that duplicate dependency entry.
       names.ExceptWith(projectNames);
