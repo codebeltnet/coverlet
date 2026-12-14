@@ -6,8 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+This patch release adopts upstream Coverlet's branch-coverage corrections through [`9a355a1`](https://github.com/coverlet-coverage/coverlet/commit/9a355a16ff7db7638b108a31b5691c0b10f85114) and fixes .NET Framework dependency exclusions. Public APIs, package and assembly identities, target frameworks, MTP registration, command-line options, configuration keys, and report formats are unchanged.
+
+> [!IMPORTANT]
+> Branch coverage can decrease without any change to your code or tests. Earlier versions credited every branch jumping to a shared target with each arrival at that target, which over-reported covered branches. Line coverage is unchanged. Across five Codebelt consumer repositories, branch coverage was unchanged in two and fell by 1.53 to 25 percentage points per module in the other three, for example from 90.48% to 84.67% in Asp.Versioning and from 61.39% to 57.23% in Cuemon.Core. Review branch thresholds (`--coverlet-threshold-type branch`) and external quality gates before upgrading. See [UPSTREAM.md](UPSTREAM.md#2026-12-14-adopt-upstream-branch-coverage-corrections-for-1101) for the evidence.
+
+### Changed
+
+- Update Microsoft runtime dependencies to 10.0.16 for .NET 10 and .NET Standard 2.0 and 11.0.1 for .NET 11, and Microsoft Testing Platform to 2.5.3,
+- Update NuGet.Packaging and NuGet.Versioning to 8.0.1, retaining the NuGet.Versioning 6.14.3 override for .NET Standard 2.0,
+- Update Microsoft.NET.Test.Sdk to 18.13.0, xunit.v3.mtp-v2 to 4.0.4, xunit.runner.visualstudio to 4.0.2, Microsoft.CodeAnalysis.CSharp to 5.12.0, and LinqKit.Microsoft.EntityFrameworkCore to 10.1.2 for tests, with ReportGenerator.Core 5.6.3 for .NET 11 tests,
+- Preserve upstream history through `9a355a1` by merge ancestry while excluding removed console, collector, MSBuild task, workflow, and upstream versioning changes.
+
 ### Fixed
 
+- Count branch hits on the executed branch edge instead of at the jump target, so a branch is no longer reported as covered because another branch reached the same target; this replaces the exception-handler-aware trampolines introduced in 11.0.0,
+- Apply `--coverlet-exclude-by-file` and `ExcludeByFile` to each sequence point instead of each method, including code mapped by `#line` directives or generated files,
+- Skip compiler-generated branches for runtime-async catch flags, awaited catch dispatch, delegate caches loaded by the first instruction, interpolated `Debug.Assert` messages, and repeated string-switch null checks, while keeping the last string-switch comparison as a branch point,
+- Correct branch detection for async disposal, await expressions, and unreachable branches in async lambdas,
+- Saturate merged line and branch hit counts at `int.MaxValue` instead of overflowing to negative values,
 - Emit a build-time dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) when the SDK does not generate `deps.json` (such as on .NET Framework), and read it alongside `*.deps.json` in `ProcessAssemblyHelper`, preventing external copy-local dependencies with embedded or adjacent PDBs (such as `xunit.v3.assert`, `Microsoft.TestPlatform.CoreUtilities`, and `Microsoft.TestPlatform.PlatformAbstractions`) from contaminating .NET Framework coverage reports while preserving all direct and transitive project references.
 
 ## [11.0.0] - 2026-11-10
