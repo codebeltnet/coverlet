@@ -56,8 +56,8 @@ Example test project:
   <ItemGroup>
     <PackageReference Include="xunit.v3" Version="4.0.2" />
     <PackageReference Include="xunit.v3.runner.console" Version="4.0.2" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
-    <PackageReference Include="Codebelt.Coverlet.MTP" Version="10.1.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" />
+    <PackageReference Include="Codebelt.Coverlet.MTP" Version="11.0.0" />
   </ItemGroup>
 </Project>
 ```
