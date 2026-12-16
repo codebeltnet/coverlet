@@ -92,4 +92,22 @@ WARNING:  DO NOT MODIFY this file unless you are knowledgeable about MSBuild and
       <FileWrites Include="$(_coverletDependencyExclusionsFilePath)" Condition="'@(_CoverletDependencyAssemblyNames)' != ''" />
     </ItemGroup>
   </Target>
+
+  <!--
+    Publish the dependency exclusion manifest beside the test assembly so a published
+    .NET Framework test executable applies the same exclusions as the build output.
+  -->
+  <Target Name="CoverletPublishDependencyExclusions"
+          AfterTargets="ComputeResolvedFilesToPublishList"
+          Condition="'$(GenerateDependencyFile)' != 'true' AND '$(OutputPath)' != ''">
+    <PropertyGroup>
+      <_coverletDependencyExclusionsPublishSource>$([MSBuild]::EnsureTrailingSlash('$(OutputPath)'))CoverletDependencyExclusions_$(AssemblyName)</_coverletDependencyExclusionsPublishSource>
+    </PropertyGroup>
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(_coverletDependencyExclusionsPublishSource)"
+                             Condition="Exists('$(_coverletDependencyExclusionsPublishSource)')"
+                             RelativePath="CoverletDependencyExclusions_$(AssemblyName)"
+                             CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
 </Project>
