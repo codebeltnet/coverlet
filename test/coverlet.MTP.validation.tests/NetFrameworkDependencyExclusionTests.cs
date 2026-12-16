@@ -130,6 +130,37 @@ public class NetFrameworkDependencyExclusionTests : MtpValidationTestBase
     Assert.Equal([$"{DirectLibraryName}.dll"], jsonModules);
   }
 
+  [Fact]
+  public async Task NetFrameworkCoverage_PublishedTestsKeepDependencyExclusions()
+  {
+    Assert.SkipUnless(OperatingSystem.IsWindows(), "Test requires Windows");
+
+    string testName = TestContext.Current.TestCase!.TestMethodName!;
+    using var testProject = CreateNetFrameworkProject(testName);
+    string publishDirectory = Path.Combine(testProject.SolutionDirectory, "publish");
+    await PublishTestProjectAsync(Path.Combine(testProject.TestProjectPath, $"{TestProjectName}.csproj"), publishDirectory);
+
+    Assert.Empty(Directory.GetFiles(publishDirectory, "*.deps.json"));
+    Assert.True(File.Exists(Path.Combine(publishDirectory, $"CoverletDependencyExclusions_{TestProjectName}")));
+    Assert.True(File.Exists(Path.Combine(publishDirectory, "xunit.v3.assert.dll")));
+    Assert.True(File.Exists(Path.Combine(publishDirectory, "Microsoft.TestPlatform.CoreUtilities.dll")));
+
+    TestResult result = await RunNetFrameworkTestsWithCoverageAsync(
+      Path.Combine(publishDirectory, $"{TestProjectName}.exe"),
+      "--coverlet --coverlet-output-format json --results-directory ./results-publish");
+
+    TestContext.Current?.AddAttachment("Test Output", result.CombinedOutput);
+
+    Assert.True(result.ExitCode == 0,
+      $"Expected exit code 0 but got {result.ExitCode}.\n\n{result.CombinedOutput}");
+
+    string jsonFile = Assert.Single(Directory.GetFiles(Path.Combine(publishDirectory, "results-publish"), "coverage.*.json", SearchOption.AllDirectories));
+    using JsonDocument doc = JsonDocument.Parse(await File.ReadAllTextAsync(jsonFile, TestContext.Current!.CancellationToken));
+    string[] jsonModules = [.. doc.RootElement.EnumerateObject().Select(p => p.Name).OrderBy(n => n, StringComparer.OrdinalIgnoreCase)];
+
+    Assert.Equal([$"{TransitiveLibraryName}.dll", $"{DirectLibraryName}.dll"], jsonModules);
+  }
+
   private TestProjectInfo CreateNetFrameworkProject(string testName)
   {
     string artifactsTemp = Path.Combine(RepoRoot, "artifacts", "tmp", BuildConfiguration.ToLowerInvariant());
@@ -324,6 +355,29 @@ Global
 	EndGlobalSection
 EndGlobal
 """);
+  }
+
+  private async Task PublishTestProjectAsync(string projectFilePath, string publishDirectory)
+  {
+    var processStartInfo = new ProcessStartInfo
+    {
+      FileName = "dotnet",
+      Arguments = $"publish \"{projectFilePath}\" -c {BuildConfiguration} -o \"{publishDirectory}\"",
+      RedirectStandardOutput = true,
+      RedirectStandardError = true,
+      UseShellExecute = false,
+      CreateNoWindow = true,
+    };
+
+    using var process = Process.Start(processStartInfo)!;
+    Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
+    Task<string> stderrTask = process.StandardError.ReadToEndAsync();
+
+    await Task.WhenAll(stdoutTask, stderrTask, process.WaitForExitAsync());
+
+    Assert.True(
+      process.ExitCode == 0,
+      $"Publish failed with exit code {process.ExitCode}.\n\nStdOut:\n{await stdoutTask}\n\nStdErr:\n{await stderrTask}");
   }
 
   private static async Task<TestResult> RunNetFrameworkTestsWithCoverageAsync(string testExecutablePath, string arguments)
