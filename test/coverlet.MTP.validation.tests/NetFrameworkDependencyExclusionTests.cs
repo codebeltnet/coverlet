@@ -287,9 +287,9 @@ public sealed class ProductService
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="{{MtpPackageVersions.MicrosoftNETTestSdk}}" />
     <PackageReference Include="xunit.v3.mtp-v2" Version="{{MtpPackageVersions.XunitV3}}" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="{{MtpPackageVersions.XunitRunnerVisualstudio}}" />
     <PackageReference Include="Microsoft.Testing.Platform" Version="{{MtpPackageVersions.MicrosoftTestingPlatform}}" />
     <PackageReference Include="Codebelt.Coverlet.MTP" Version="{{coverletMtpVersion}}" />
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3">
