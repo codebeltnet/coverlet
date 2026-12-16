@@ -13,7 +13,7 @@
     <MoqVersion>4.21.0</MoqVersion>
     <NugetPackageVersion>8.0.1</NugetPackageVersion>
     <XunitV3Version>4.0.4</XunitV3Version>
-    <XunitRunnerVisualstudioVersion>4.0.1</XunitRunnerVisualstudioVersion>
+    <XunitRunnerVisualstudioVersion>4.0.2</XunitRunnerVisualstudioVersion>
   </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.13.0" />
@@ -33,7 +33,7 @@
     <PackageVersion Include="System.Linq.Async" Version="7.0.1" />
     <PackageVersion Include="System.Memory" Version="4.6.3" />
     <PackageVersion Include="System.Threading.Tasks.Extensions" Version="4.6.3" />
-    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="$(XunitRunnerVisualstudioVersion)" />
     <PackageVersion Include="xunit.v3.mtp-v2" Version="$(XunitV3Version)" />
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0' Or '$(TargetFramework)' == 'netstandard2.0'">
