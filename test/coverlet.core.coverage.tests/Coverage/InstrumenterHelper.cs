@@ -177,7 +177,7 @@ namespace Coverlet.Core.Tests
         }
         else
         {
-          serviceCollection.AddSingleton<IInstrumentationHelper, InstrumentationHelper>();
+          serviceCollection.AddSingleton<IInstrumentationHelper, RestoreScopedInstrumentationHelper>();
         }
         serviceCollection.AddSingleton<ISourceRootTranslator, SourceRootTranslator>(serviceProvider =>
               string.IsNullOrEmpty(testModule) ?
@@ -215,8 +215,54 @@ namespace Coverlet.Core.Tests
     }
   }
 
+  /// <summary>
+  /// Marks module restores so that <see cref="CustomRetryHelper"/> can tell them apart from other retried file operations.
+  /// The restore scope is tracked explicitly: exception stack traces cannot be used for this, because runtime inlining
+  /// (for example Dynamic PGO guarded devirtualization) can remove the restore frames from them.
+  /// </summary>
+  class RestoreScopedInstrumentationHelper : InstrumentationHelper
+  {
+    public RestoreScopedInstrumentationHelper(IProcessExitHandler processExitHandler, IRetryHelper retryHelper, IFileSystem fileSystem, ILogger logger, ISourceRootTranslator sourceTranslator)
+        : base(processExitHandler, retryHelper, fileSystem, logger, sourceTranslator)
+    {
+    }
+
+    public override void RestoreOriginalModule(string module, string identifier)
+    {
+      using (CustomRetryHelper.EnterRestoreScope())
+      {
+        base.RestoreOriginalModule(module, identifier);
+      }
+    }
+
+    public override void RestoreOriginalModules()
+    {
+      using (CustomRetryHelper.EnterRestoreScope())
+      {
+        base.RestoreOriginalModules();
+      }
+    }
+  }
+
   class CustomRetryHelper : IRetryHelper
   {
+    [ThreadStatic]
+    private static int s_restoreDepth;
+
+    /// <summary>
+    /// Gets a value indicating whether the current thread is restoring instrumented modules.
+    /// </summary>
+    internal static bool IsRestoring => s_restoreDepth > 0;
+
+    /// <summary>
+    /// Enters a module-restore scope on the current thread; dispose the result to leave it.
+    /// </summary>
+    internal static IDisposable EnterRestoreScope()
+    {
+      s_restoreDepth++;
+      return new RestoreScope();
+    }
+
     public T Do<T>(Func<T> action, Func<TimeSpan> backoffStrategy, int maxAttemptCount = 3)
     {
       var exceptions = new List<Exception>();
@@ -236,27 +282,18 @@ namespace Coverlet.Core.Tests
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-          if (ex.ToString().Contains("RestoreOriginalModules") || ex.ToString().Contains("RestoreOriginalModule"))
+          if (IsRestoring)
           {
             // If we're restoring modules mean that process are closing and we cannot override copied test file because is locked so we hide error
             // to have a correct process exit value
             return default;
           }
-          else
-          {
-            exceptions.Add(ex);
-          }
+
+          exceptions.Add(ex);
         }
       }
-      // Do not throw exception if we're restoring modules
-      if (exceptions.ToString().Contains("RestoreOriginalModules") || exceptions.ToString().Contains("RestoreOriginalModule"))
-      {
-        return default;
-      }
-      else
-      {
-        throw new AggregateException(exceptions);
-      }
+
+      throw new AggregateException(exceptions);
     }
 
     public void Retry(Action action, Func<TimeSpan> backoffStrategy, int maxAttemptCount = 3)
@@ -266,6 +303,20 @@ namespace Coverlet.Core.Tests
         action();
         return null;
       }, backoffStrategy, maxAttemptCount);
+    }
+
+    private sealed class RestoreScope : IDisposable
+    {
+      private bool _disposed;
+
+      public void Dispose()
+      {
+        if (!_disposed)
+        {
+          _disposed = true;
+          s_restoreDepth--;
+        }
+      }
     }
   }
 
