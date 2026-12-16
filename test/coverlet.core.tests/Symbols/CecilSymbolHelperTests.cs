@@ -794,6 +794,23 @@ namespace Coverlet.Core.Tests.Symbols
       Assert.Equal(4, points.Count);
     }
 
+    [Theory]
+    [InlineData(nameof(AwaitedCatchDispatch.SyncCatchFollowedBySwitch))]
+    [InlineData(nameof(AwaitedCatchDispatch.ThreeSyncCatchesFollowedBySwitch))]
+    [InlineData(nameof(AwaitedCatchDispatch.ThreeSyncCatchesFollowedByParamSwitch))]
+    public void GetBranchPoints_SyncCatchFollowedByUserSwitch_Reported(string methodName)
+    {
+      // arrange
+      MethodDefinition method = GetAwaitedCatchDispatchMoveNext(methodName);
+      Instruction userSwitch = method.Body.Instructions.Single(x => x.OpCode == OpCodes.Switch && x.Previous.OpCode == OpCodes.Sub);
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.Equal(4, points.Count(x => x.Offset == userSwitch.Offset));
+    }
+
     private MethodDefinition GetAwaitedCatchDispatchMoveNext(string methodName)
     {
       TypeDefinition type = _module.Types.Single(x => x.FullName == typeof(AwaitedCatchDispatch).FullName);

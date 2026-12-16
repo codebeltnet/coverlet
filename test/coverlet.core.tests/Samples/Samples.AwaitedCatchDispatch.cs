@@ -34,5 +34,81 @@ namespace Coverlet.Core.Samples.Tests
         }
       }
     }
+
+    // A normal synchronous catch followed immediately by a user-written switch starting at case 1
+    // must keep all switch branch points in both Debug and Release.
+    public async Task<int> SyncCatchFollowedBySwitch(int value)
+    {
+      await Task.Yield();
+      int code = value;
+      try
+      {
+        if (code < 0)
+        {
+          throw new InvalidOperationException();
+        }
+      }
+      catch (InvalidOperationException)
+      {
+        code = 1;
+      }
+
+      switch (code)
+      {
+        case 1: return 10;
+        case 2: return 20;
+        case 3: return 30;
+        default: return 0;
+      }
+    }
+
+    // Three normal synchronous catches writing 1..3 to a user local followed by a switch starting at case 1
+    // must keep all switch branch points.
+    public async Task<int> ThreeSyncCatchesFollowedBySwitch(int value)
+    {
+      await Task.Yield();
+      int code = value;
+      try
+      {
+        if (code == -1) throw new ArgumentNullException();
+        if (code == -2) throw new ArgumentOutOfRangeException();
+        if (code == -3) throw new InvalidOperationException();
+      }
+      catch (ArgumentNullException) { code = 1; }
+      catch (ArgumentOutOfRangeException) { code = 2; }
+      catch (InvalidOperationException) { code = 3; }
+
+      switch (code)
+      {
+        case 1: return 10;
+        case 2: return 20;
+        case 3: return 30;
+        default: return 0;
+      }
+    }
+
+    // Three normal synchronous catches writing 1..3 to a hoisted parameter followed by a switch starting at case 1
+    // must keep all switch branch points.
+    public async Task<int> ThreeSyncCatchesFollowedByParamSwitch(int value)
+    {
+      await Task.Yield();
+      try
+      {
+        if (value == -1) throw new ArgumentNullException();
+        if (value == -2) throw new ArgumentOutOfRangeException();
+        if (value == -3) throw new InvalidOperationException();
+      }
+      catch (ArgumentNullException) { value = 1; }
+      catch (ArgumentOutOfRangeException) { value = 2; }
+      catch (InvalidOperationException) { value = 3; }
+
+      switch (value)
+      {
+        case 1: return 10;
+        case 2: return 20;
+        case 3: return 30;
+        default: return 0;
+      }
+    }
   }
 }

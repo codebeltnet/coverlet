@@ -852,16 +852,10 @@ namespace Coverlet.Core.Symbols
           //
           // Debug:   ldarg.0 / ldfld '<>s__2' / stloc / ldloc / ldc.i4.1 / sub / switch (...)
           // Release: ldloc.2 / ldc.i4.1 / sub / switch (...)
-          int switchIndex = currentIndex < 0 ? 0 : Enumerable.Range(currentIndex + 3, 4).FirstOrDefault(x =>
-              x < bodyInstructions.Count &&
-              bodyInstructions[x].OpCode == OpCodes.Switch &&
-              bodyInstructions[x - 1].OpCode == OpCodes.Sub &&
-              bodyInstructions[x - 2].OpCode == OpCodes.Ldc_I4 && (int)bodyInstructions[x - 2].Operand == 1 &&
-              bodyInstructions[x - 3].OpCode == OpCodes.Ldloc);
-
-          if (switchIndex > 0)
+          if (TryFindAwaitedCatchDispatchSwitch(methodDefinition, handlers, handler, bodyInstructions, currentIndex, out int switchOffset))
           {
-            detectedBranches.Add(bodyInstructions[switchIndex].Offset);
+            detectedBranches.Add(switchOffset);
+            numberOfCatchBlocks = 1;
             continue;
           }
 
@@ -882,12 +876,191 @@ namespace Coverlet.Core.Symbols
 
             currentIndex = firstBranchIndex;
           }
+
+          numberOfCatchBlocks = 1;
         }
 
         _compilerGeneratedBranchesToExclude.TryAdd(methodDefinition.FullName, [.. detectedBranches]);
       }
 
       return _compilerGeneratedBranchesToExclude[methodDefinition.FullName].Contains(instruction.Offset);
+    }
+
+    private static bool TryFindAwaitedCatchDispatchSwitch(
+      MethodDefinition methodDefinition,
+      Collection<ExceptionHandler> handlers,
+      ExceptionHandler lastHandler,
+      List<Instruction> bodyInstructions,
+      int currentIndex,
+      out int switchOffset)
+    {
+      switchOffset = 0;
+      if (currentIndex < 0 || currentIndex >= bodyInstructions.Count)
+      {
+        return false;
+      }
+
+      // A user-written switch expression or statement starting with a visible sequence point at HandlerEnd
+      // is never a compiler-generated catch dispatch.
+      if (methodDefinition.DebugInformation?.GetSequencePoint(bodyInstructions[currentIndex]) is { IsHidden: false })
+      {
+        return false;
+      }
+
+      // Debug shape: ldarg.0 / ldfld '<>s__N' / stloc V / ldloc V / ldc.i4 1 / sub / switch (...)
+      if (currentIndex + 6 < bodyInstructions.Count &&
+          bodyInstructions[currentIndex].OpCode == OpCodes.Ldarg &&
+          bodyInstructions[currentIndex].Operand == methodDefinition.Body.ThisParameter &&
+          bodyInstructions[currentIndex + 1].OpCode == OpCodes.Ldfld &&
+          bodyInstructions[currentIndex + 1].Operand is FieldReference selectorField &&
+          selectorField.Name.StartsWith("<>s__", StringComparison.Ordinal) &&
+          bodyInstructions[currentIndex + 2].OpCode == OpCodes.Stloc &&
+          bodyInstructions[currentIndex + 3].OpCode == OpCodes.Ldloc &&
+          bodyInstructions[currentIndex + 2].Operand == bodyInstructions[currentIndex + 3].Operand &&
+          bodyInstructions[currentIndex + 4].OpCode == OpCodes.Ldc_I4 &&
+          (int)bodyInstructions[currentIndex + 4].Operand == 1 &&
+          bodyInstructions[currentIndex + 5].OpCode == OpCodes.Sub &&
+          bodyInstructions[currentIndex + 6].OpCode == OpCodes.Switch &&
+          bodyInstructions[currentIndex + 6].Operand is Instruction[] debugTargets &&
+          debugTargets.Length >= 3 &&
+          HandlersAssignCatchSelectorField(handlers, lastHandler, selectorField, debugTargets.Length))
+      {
+        switchOffset = bodyInstructions[currentIndex + 6].Offset;
+        return true;
+      }
+
+      // Release shape: ldloc V / ldc.i4 1 / sub / switch (...)
+      if (currentIndex + 3 < bodyInstructions.Count &&
+          bodyInstructions[currentIndex].OpCode == OpCodes.Ldloc &&
+          bodyInstructions[currentIndex].Operand is VariableDefinition selectorLocal &&
+          !IsNamedUserLocal(methodDefinition, selectorLocal) &&
+          bodyInstructions[currentIndex + 1].OpCode == OpCodes.Ldc_I4 &&
+          (int)bodyInstructions[currentIndex + 1].Operand == 1 &&
+          bodyInstructions[currentIndex + 2].OpCode == OpCodes.Sub &&
+          bodyInstructions[currentIndex + 3].OpCode == OpCodes.Switch &&
+          bodyInstructions[currentIndex + 3].Operand is Instruction[] releaseTargets &&
+          releaseTargets.Length >= 3 &&
+          HandlersAssignCatchSelectorLocal(handlers, lastHandler, selectorLocal, releaseTargets.Length))
+      {
+        switchOffset = bodyInstructions[currentIndex + 3].Offset;
+        return true;
+      }
+
+      return false;
+    }
+
+    private static bool IsNamedUserLocal(MethodDefinition methodDefinition, VariableDefinition local)
+    {
+      if (methodDefinition.DebugInformation is not { Scope: not null } debugInfo)
+      {
+        return false;
+      }
+
+      foreach (ScopeDebugInformation scope in debugInfo.GetScopes())
+      {
+        foreach (VariableDebugInformation variable in scope.Variables)
+        {
+          if (variable.Index == local.Index &&
+              !string.IsNullOrEmpty(variable.Name) &&
+              !variable.Name.StartsWith("<>", StringComparison.Ordinal))
+          {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    }
+
+    private static bool HandlersAssignCatchSelectorField(
+      Collection<ExceptionHandler> handlers,
+      ExceptionHandler lastHandler,
+      FieldReference selectorField,
+      int targetCount)
+    {
+      var assignedSelectors = new HashSet<int>();
+      foreach (ExceptionHandler candidate in handlers)
+      {
+        if (candidate.TryStart != lastHandler.TryStart || candidate.TryEnd != lastHandler.TryEnd)
+        {
+          continue;
+        }
+
+        if (candidate.HandlerType is not (ExceptionHandlerType.Catch or ExceptionHandlerType.Filter))
+        {
+          continue;
+        }
+
+        Instruction leave = GetPreviousNonNop(candidate.HandlerEnd);
+        if (leave is not { OpCode.Code: Code.Leave } || leave.Operand != lastHandler.HandlerEnd)
+        {
+          continue;
+        }
+
+        Instruction stfld = GetPreviousNonNop(leave);
+        Instruction ldc = GetPreviousNonNop(stfld);
+        if (stfld is { OpCode.Code: Code.Stfld, Operand: FieldReference writtenField } &&
+            writtenField.FullName == selectorField.FullName &&
+            ldc is { OpCode.Code: Code.Ldc_I4, Operand: int selectorValue } &&
+            selectorValue >= 1 &&
+            selectorValue <= targetCount)
+        {
+          assignedSelectors.Add(selectorValue);
+        }
+      }
+
+      return assignedSelectors.Count == targetCount;
+    }
+
+    private static bool HandlersAssignCatchSelectorLocal(
+      Collection<ExceptionHandler> handlers,
+      ExceptionHandler lastHandler,
+      VariableDefinition selectorLocal,
+      int targetCount)
+    {
+      var assignedSelectors = new HashSet<int>();
+      foreach (ExceptionHandler candidate in handlers)
+      {
+        if (candidate.TryStart != lastHandler.TryStart || candidate.TryEnd != lastHandler.TryEnd)
+        {
+          continue;
+        }
+
+        if (candidate.HandlerType is not (ExceptionHandlerType.Catch or ExceptionHandlerType.Filter))
+        {
+          continue;
+        }
+
+        Instruction leave = GetPreviousNonNop(candidate.HandlerEnd);
+        if (leave is not { OpCode.Code: Code.Leave } || leave.Operand != lastHandler.HandlerEnd)
+        {
+          continue;
+        }
+
+        Instruction stloc = GetPreviousNonNop(leave);
+        Instruction ldc = GetPreviousNonNop(stloc);
+        if (stloc is { OpCode.Code: Code.Stloc } &&
+            stloc.Operand == selectorLocal &&
+            ldc is { OpCode.Code: Code.Ldc_I4, Operand: int selectorValue } &&
+            selectorValue >= 1 &&
+            selectorValue <= targetCount)
+        {
+          assignedSelectors.Add(selectorValue);
+        }
+      }
+
+      return assignedSelectors.Count == targetCount;
+    }
+
+    private static Instruction GetPreviousNonNop(Instruction instruction)
+    {
+      Instruction current = instruction?.Previous;
+      while (current is { OpCode.Code: Code.Nop })
+      {
+        current = current.Previous;
+      }
+
+      return current;
     }
 
     private static bool SkipGeneratedBranchesForAwaitForeach(List<Instruction> instructions, Instruction instruction)
