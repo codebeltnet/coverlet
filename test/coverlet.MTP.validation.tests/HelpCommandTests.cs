@@ -465,6 +465,7 @@ public class HelpCommandTests
       UseShellExecute = false,
       CreateNoWindow = true
     };
+    BuildProcessIsolation.Apply(processStartInfo);
 
     using var process = Process.Start(processStartInfo);
 
@@ -487,6 +488,7 @@ public class HelpCommandTests
       UseShellExecute = false,
       CreateNoWindow = true
     };
+    BuildProcessIsolation.Apply(processStartInfo);
 
     using var process = Process.Start(processStartInfo);
 
@@ -569,6 +571,7 @@ private async Task<int> BuildProject(string projectPath)
       UseShellExecute = false,
       CreateNoWindow = true
     };
+    BuildProcessIsolation.Apply(processStartInfo);
 
     using var process = Process.Start(processStartInfo);
 

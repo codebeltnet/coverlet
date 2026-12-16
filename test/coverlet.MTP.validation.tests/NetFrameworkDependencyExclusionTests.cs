@@ -368,6 +368,7 @@ EndGlobal
       UseShellExecute = false,
       CreateNoWindow = true,
     };
+    BuildProcessIsolation.Apply(processStartInfo);
 
     using var process = Process.Start(processStartInfo)!;
     Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();

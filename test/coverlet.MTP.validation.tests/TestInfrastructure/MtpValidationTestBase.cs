@@ -66,10 +66,15 @@ public abstract class MtpValidationTestBase
 
     // ── Solution directory helpers ───────────────────────────────────────────
 
+    private const int DeleteAttempts = 3;
+    private const string FallbackSuffixFormat = "HHmmssfff";
+
     /// <summary>
     /// Creates a unique solution directory under <paramref name="artifactsTemp"/>.
-    /// If the directory already exists from a previous run it is deleted first.
-    /// On deletion failure a timestamp-suffixed alternative path is used.
+    /// If the directory already exists from a previous run it is deleted first, retrying briefly while files are released.
+    /// If it still cannot be deleted, a timestamp-suffixed alternative is used whose name has the same length as the
+    /// preferred one, so the fallback never lengthens the generated paths. .NET Framework test hosts fail with
+    /// <see cref="FileNotFoundException"/> when a path reaches MAX_PATH (260 characters).
     /// </summary>
     protected static string CreateSolutionDirectory(
         string artifactsTemp,
@@ -78,21 +83,47 @@ public abstract class MtpValidationTestBase
     {
         string path = Path.Combine(artifactsTemp, $"{prefix}{sanitizedTestName}");
 
-        if (Directory.Exists(path))
+        if (Directory.Exists(path) && !TryDeleteDirectory(path))
         {
-            try
-            {
-                Directory.Delete(path, recursive: true);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                path = Path.Combine(artifactsTemp,
-                    $"{prefix}{sanitizedTestName}_{DateTime.Now:HHmmssfff}");
-            }
+            path = Path.Combine(artifactsTemp, CreateFallbackDirectoryName(prefix, sanitizedTestName, DateTime.Now));
         }
 
         Directory.CreateDirectory(path);
         return path;
+    }
+
+    /// <summary>
+    /// Returns <paramref name="prefix"/> and <paramref name="sanitizedTestName"/> with a timestamp suffix that replaces
+    /// the end of the test name, so the result is never longer than <c>prefix + sanitizedTestName</c> when the test name
+    /// can absorb the suffix.
+    /// </summary>
+    internal static string CreateFallbackDirectoryName(string prefix, string sanitizedTestName, DateTime timestamp)
+    {
+        string suffix = "_" + timestamp.ToString(FallbackSuffixFormat, System.Globalization.CultureInfo.InvariantCulture);
+        int keep = Math.Max(1, sanitizedTestName.Length - suffix.Length);
+        string name = sanitizedTestName.Length > keep ? sanitizedTestName[..keep] : sanitizedTestName;
+        return $"{prefix}{name}{suffix}";
+    }
+
+    private static bool TryDeleteDirectory(string path)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                Directory.Delete(path, recursive: true);
+                return true;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == DeleteAttempts)
+                {
+                    return false;
+                }
+
+                Thread.Sleep(TimeSpan.FromMilliseconds(250 * attempt));
+            }
+        }
     }
 
     /// <summary>Removes invalid path characters and trims to 50 characters.</summary>
@@ -272,7 +303,7 @@ public abstract class MtpValidationTestBase
     /// <summary>Builds the solution at <paramref name="solutionPath"/> and asserts success.</summary>
     protected async Task BuildProjectAsync(string solutionPath)
     {
-        var psi = new ProcessStartInfo
+        var psi = BuildProcessIsolation.Apply(new ProcessStartInfo
         {
             FileName = "dotnet",
             Arguments = $"build \"{solutionPath}\" -c {BuildConfiguration}",
@@ -280,7 +311,7 @@ public abstract class MtpValidationTestBase
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
-        };
+        });
 
         using var process = Process.Start(psi)!;
 
