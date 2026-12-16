@@ -6,9 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+### Changed
+
+- Update Microsoft runtime dependencies to 10.0.16 for .NET 10 and .NET Standard 2.0 and 11.0.1 for .NET 11, which resolves the System.Text.Json 10.0.15 high-severity advisories (GHSA-jhxf-6qff-p2jg, GHSA-mr7c-36pq-2g89) reported for the .NET Standard 2.0 assets restored by .NET Framework consumers,
+- Require Microsoft.Testing.Platform 2.5.3 or later and NuGet.Versioning 8.0.1 for .NET 10 and .NET 11; consumers that pin Microsoft.Testing.Platform 2.5.2 must update it, because restore otherwise fails with NU1605 (package downgrade),
+- Update test and build tooling dependencies, including Microsoft.NET.Test.Sdk 18.13.0, xunit.v3 4.0.4, xunit.runner.visualstudio 4.0.2, Microsoft.CodeAnalysis.CSharp 5.13.0, ReportGenerator.Core 5.6.3 (.NET 11), and LinqKit.Microsoft.EntityFrameworkCore 10.1.2 (.NET 10) and 11.0.2 (.NET 11),
+- Make the coverage test helper recognize module restores through an explicit restore scope instead of matching method names in exception stack traces, which runtime inlining (Dynamic PGO) can remove and which caused intermittent `UnauthorizedAccessException` failures on .NET 10 and .NET 11,
+- Run the MTP validation tests' `dotnet` build commands without MSBuild node reuse or the MSBuild server, retry deleting stale generated solution directories, and keep any timestamped fallback directory name to the length of the preferred name, avoiding intermittent .NET Framework `FileNotFoundException` failures when generated paths reached MAX_PATH.
+
 ### Fixed
 
-- Emit a build-time dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) when the SDK does not generate `deps.json` (such as on .NET Framework), and read it alongside `*.deps.json` in `ProcessAssemblyHelper`, preventing external copy-local dependencies with embedded or adjacent PDBs (such as `xunit.v3.assert`, `Microsoft.TestPlatform.CoreUtilities`, and `Microsoft.TestPlatform.PlatformAbstractions`) from contaminating .NET Framework coverage reports while preserving all direct and transitive project references.
+- Emit a build-time dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) when the SDK does not generate `deps.json` (such as on .NET Framework), and read it alongside `*.deps.json` in `ProcessAssemblyHelper`, preventing external copy-local dependencies with embedded or adjacent PDBs (such as `xunit.v3.assert`, `Microsoft.TestPlatform.CoreUtilities`, and `Microsoft.TestPlatform.PlatformAbstractions`) from contaminating .NET Framework coverage reports while preserving all direct and transitive project references; .NET Framework projects that set `CopyLocalLockFileAssemblies=false` do not get the manifest when published (see Known Limitations in the integration guide).
 
 ## [11.0.0] - 2026-11-10
 
