@@ -113,4 +113,127 @@ public sealed class CoverageConfigurationDependencyDiscoveryTests
 
     Assert.Equal(["Other.Product.dll", "xunit.v3.runner.utility.netcore.dll"], selected);
   }
+
+  [Fact]
+  public void WhenDepsJsonIsAbsentAndBuildManifestExistsThenExactDependenciesAreExcludedWhileSharedPrefixProjectsRemainSelected()
+  {
+    string directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(directory);
+    try
+    {
+      File.WriteAllLines(Path.Combine(directory, "CoverletDependencyExclusions_MyNetFxTests"), [
+        "Microsoft.TestPlatform.CoreUtilities",
+        "Microsoft.TestPlatform.PlatformAbstractions",
+        "xunit.v3.assert",
+        "Example.Shared.Testing",
+        "ThirdParty.Transitive"
+      ]);
+
+      var config = new CoverageConfiguration(
+        Mock.Of<ICommandLineOptions>(),
+        configFileSettings: null,
+        testModulePath: Path.Combine(directory, "MyNetFxTests.exe"));
+      var selector = new InstrumentationHelper(
+        Mock.Of<IProcessExitHandler>(), Mock.Of<IRetryHelper>(), Mock.Of<IFileSystem>(),
+        Mock.Of<Coverlet.Core.Abstractions.ILogger>(), Mock.Of<ISourceRootTranslator>());
+
+      string[] modules = [
+        "Example.Shared.Core.dll",
+        "Example.Shared.Product.dll",
+        "Example.Shared.Testing.dll",
+        "ThirdParty.Transitive.dll",
+        "Microsoft.TestPlatform.CoreUtilities.dll",
+        "Microsoft.TestPlatform.PlatformAbstractions.dll",
+        "xunit.v3.assert.dll",
+        "xunit.v3.runner.utility.netfx.dll",
+        "xunit.runner.visualstudio.testadapter.dll"
+      ];
+
+      string[] filters = config.GetExcludeFilters();
+      Assert.All(filters, filter => Assert.True(selector.IsValidFilterExpression(filter), $"Invalid generated filter: {filter}"));
+      string[] validFilters = [.. filters.Where(selector.IsValidFilterExpression)];
+      string[] selected = [.. selector.SelectModules(modules, config.GetIncludeFilters(), validFilters)];
+
+      Assert.Equal(["Example.Shared.Core.dll", "Example.Shared.Product.dll"], selected);
+    }
+    finally
+    {
+      Directory.Delete(directory, recursive: true);
+    }
+  }
+
+  [Theory]
+  [InlineData(false)]
+  [InlineData(true)]
+  public void WhenBuildManifestExistsAndExplicitExclusionOrConfigFileIsUsedThenDynamicDiscoveryIsBypassed(bool useConfigFile)
+  {
+    string directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(directory);
+    try
+    {
+      File.WriteAllLines(Path.Combine(directory, "CoverletDependencyExclusions_MyNetFxTests"), [
+        "xunit.v3.assert",
+        "Example.Shared.Testing"
+      ]);
+
+      string[] explicitFilters = ["[Example.Shared.Core]*"];
+      var options = new Mock<ICommandLineOptions>();
+      if (!useConfigFile)
+      {
+        string[]? cliFilters = explicitFilters;
+        options.Setup(x => x.TryGetOptionArgumentList(Coverlet.MTP.CommandLine.CoverletOptionNames.Exclude, out cliFilters))
+          .Returns(true);
+      }
+
+      var config = new CoverageConfiguration(
+        options.Object,
+        useConfigFile ? new CoverletMTPSettings { IsFromConfigFile = true, ExcludeFilters = explicitFilters } : null,
+        testModulePath: Path.Combine(directory, "MyNetFxTests.exe"));
+      var selector = new InstrumentationHelper(
+        Mock.Of<IProcessExitHandler>(), Mock.Of<IRetryHelper>(), Mock.Of<IFileSystem>(),
+        Mock.Of<Coverlet.Core.Abstractions.ILogger>(), Mock.Of<ISourceRootTranslator>());
+
+      string[] selected = [.. selector.SelectModules(
+        ["Example.Shared.Core.dll", "Example.Shared.Product.dll", "Example.Shared.Testing.dll"],
+        config.GetIncludeFilters(),
+        config.GetExcludeFilters())];
+
+      // Dynamic exclusions from the build manifest are bypassed when explicit CLI or authoritative config filters are supplied.
+      Assert.Equal(["Example.Shared.Product.dll", "Example.Shared.Testing.dll"], selected);
+    }
+    finally
+    {
+      Directory.Delete(directory, recursive: true);
+    }
+  }
+
+  [Fact]
+  public void WhenNoManifestExistsThenDynamicDiscoveryFallsBackCleanlyWithoutExcludingProjects()
+  {
+    string directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(directory);
+    try
+    {
+      var config = new CoverageConfiguration(
+        Mock.Of<ICommandLineOptions>(),
+        configFileSettings: null,
+        testModulePath: Path.Combine(directory, "MyNetFxTests.exe"));
+      var selector = new InstrumentationHelper(
+        Mock.Of<IProcessExitHandler>(), Mock.Of<IRetryHelper>(), Mock.Of<IFileSystem>(),
+        Mock.Of<Coverlet.Core.Abstractions.ILogger>(), Mock.Of<ISourceRootTranslator>());
+
+      string[] filters = config.GetExcludeFilters();
+      string[] selected = [.. selector.SelectModules(
+        ["Example.Shared.Core.dll", "Example.Shared.Product.dll", "xunit.v3.runner.utility.netfx.dll"],
+        config.GetIncludeFilters(),
+        filters)];
+
+      Assert.Equal(["Example.Shared.Core.dll", "Example.Shared.Product.dll"], selected);
+      Assert.DoesNotContain("[MyNetFxTests]*", filters, StringComparer.OrdinalIgnoreCase);
+    }
+    finally
+    {
+      Directory.Delete(directory, recursive: true);
+    }
+  }
 }

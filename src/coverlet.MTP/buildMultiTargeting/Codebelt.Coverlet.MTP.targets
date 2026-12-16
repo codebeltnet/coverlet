@@ -49,4 +49,65 @@ WARNING:  DO NOT MODIFY this file unless you are knowledgeable about MSBuild and
       <FileWrites Include="$(_sourceRootMappingFilePath)" Condition="'@(_mapping)'!=''" />
     </ItemGroup>
   </Target>
+
+  <!--
+    When the SDK does not emit a deps.json manifest (for example on .NET Framework),
+    write the exact managed assembly names of non-project copy-local references so
+    Coverlet.MTP can exclude external dependencies without affecting project references.
+  -->
+  <Target Name="CoverletWriteDependencyExclusions"
+          BeforeTargets="CoreCompile"
+          DependsOnTargets="ResolveReferences"
+          Condition="'$(GenerateDependencyFile)' != 'true' AND '$(OutputPath)' != '' AND '$(DesignTimeBuild)' != 'true'">
+    <ItemGroup>
+      <_CoverletProjectAssemblyNames Include="@(_ResolvedProjectReferencePaths->'%(Filename)')" />
+      <_CoverletProjectAssemblyNames Include="@(ReferenceCopyLocalPaths->'%(Filename)')"
+                                     Condition="'%(ReferenceCopyLocalPaths.ReferenceSourceTarget)' == 'ProjectReference'" />
+      <_CoverletProjectAssemblyNames Include="$(AssemblyName)" Condition="'$(AssemblyName)' != ''" />
+
+      <_CoverletDependencyCopyLocal Include="@(ReferenceCopyLocalPaths)"
+                                    Condition="'%(ReferenceCopyLocalPaths.ReferenceSourceTarget)' != 'ProjectReference'
+                                               AND ('%(ReferenceCopyLocalPaths.Extension)' == '.dll' OR '%(ReferenceCopyLocalPaths.Extension)' == '.exe')
+                                               AND '%(ReferenceCopyLocalPaths.AssetType)' != 'native'
+                                               AND '%(ReferenceCopyLocalPaths.AssetType)' != 'resources'" />
+      <_CoverletDependencyAssemblyCandidates Include="@(_CoverletDependencyCopyLocal->'%(Filename)')" />
+      <_CoverletDependencyAssemblyCandidates Remove="@(_CoverletProjectAssemblyNames)" />
+    </ItemGroup>
+    <RemoveDuplicates Inputs="@(_CoverletDependencyAssemblyCandidates)">
+      <Output TaskParameter="Filtered" ItemName="_CoverletDependencyAssemblyNames" />
+    </RemoveDuplicates>
+    <PropertyGroup>
+      <_coverletDependencyExclusionsFilePath>$([MSBuild]::EnsureTrailingSlash('$(OutputPath)'))CoverletDependencyExclusions_$(AssemblyName)</_coverletDependencyExclusionsFilePath>
+    </PropertyGroup>
+    <MakeDir Directories="$(OutputPath)" Condition="!Exists('$(OutputPath)') AND '@(_CoverletDependencyAssemblyNames)' != ''" />
+    <WriteLinesToFile File="$(_coverletDependencyExclusionsFilePath)"
+                      Lines="@(_CoverletDependencyAssemblyNames)"
+                      Overwrite="true"
+                      Encoding="UTF-8"
+                      Condition="'@(_CoverletDependencyAssemblyNames)' != ''"
+                      WriteOnlyWhenDifferent="true" />
+    <Delete Files="$(_coverletDependencyExclusionsFilePath)"
+            Condition="'@(_CoverletDependencyAssemblyNames)' == '' AND Exists('$(_coverletDependencyExclusionsFilePath)')" />
+    <ItemGroup>
+      <FileWrites Include="$(_coverletDependencyExclusionsFilePath)" Condition="'@(_CoverletDependencyAssemblyNames)' != ''" />
+    </ItemGroup>
+  </Target>
+
+  <!--
+    Publish the dependency exclusion manifest beside the test assembly so a published
+    .NET Framework test executable applies the same exclusions as the build output.
+  -->
+  <Target Name="CoverletPublishDependencyExclusions"
+          AfterTargets="ComputeResolvedFilesToPublishList"
+          Condition="'$(GenerateDependencyFile)' != 'true' AND '$(OutputPath)' != ''">
+    <PropertyGroup>
+      <_coverletDependencyExclusionsPublishSource>$([MSBuild]::EnsureTrailingSlash('$(OutputPath)'))CoverletDependencyExclusions_$(AssemblyName)</_coverletDependencyExclusionsPublishSource>
+    </PropertyGroup>
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(_coverletDependencyExclusionsPublishSource)"
+                             Condition="Exists('$(_coverletDependencyExclusionsPublishSource)')"
+                             RelativePath="CoverletDependencyExclusions_$(AssemblyName)"
+                             CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
 </Project>

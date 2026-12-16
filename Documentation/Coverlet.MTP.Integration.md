@@ -44,8 +44,8 @@ A sample project file looks like:
   <ItemGroup>
     <PackageReference Include="xunit.v3" Version="4.0.2" />
     <PackageReference Include="xunit.v3.runner.console" Version="4.0.2" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
-    <PackageReference Include="Codebelt.Coverlet.MTP" Version="10.1.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" />
+    <PackageReference Include="Codebelt.Coverlet.MTP" Version="11.0.0" />
   </ItemGroup>
 </Project>
 ```
@@ -126,7 +126,7 @@ When using command line options **without** a configuration file, the following 
 
 **Dynamic Exclude Filters (Dependency Discovery):**
 
-When neither `--coverlet-exclude` nor a configuration file supplies exclusions, Coverlet.MTP also discovers managed runtime assemblies from non-project libraries in the `*.deps.json` files next to the test module, including RID-specific runtime assets. Assemblies already loaded in the controller process are also excluded, except for the test assembly itself.
+When neither `--coverlet-exclude` nor a configuration file supplies exclusions, Coverlet.MTP also discovers managed runtime assemblies from non-project libraries in the `*.deps.json` files next to the test module, including RID-specific runtime assets. When the SDK does not emit `*.deps.json` (for example on .NET Framework targets), `Codebelt.Coverlet.MTP` emits a build-time dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) listing the exact managed assembly names of non-project copy-local references while preserving all direct and transitive project references. Assemblies already loaded in the controller process are also excluded, except for the test assembly itself.
 
 Generated filters match exact assembly names, such as `[Example.Testing.Infrastructure]*`. Package IDs are resolved to their runtime assembly filenames instead of being generalized into namespace wildcards. A project assembly sharing a dependency's name prefix remains eligible for coverage. User-specified wildcard filters retain their normal matching behavior.
 
@@ -452,6 +452,7 @@ The `Codebelt.Coverlet.MTP` extension integrates with the Microsoft Testing Plat
 ## Known Limitations
 
 - **`--coverlet-include-test-assembly` may be accepted, but the MTP test assembly itself cannot be instrumented**: In the MTP model the test assembly is also the controller process. Coverlet uses static (ahead-of-time) instrumentation and must rewrite the binary on disk before it is loaded. Because the controller executable is already in use when instrumentation runs, attempting to rewrite that assembly causes instrumentation of the test/controller assembly to fail. Coverlet logs a warning for that module and continues processing other eligible modules; it does not fail silently. This is a fundamental architectural constraint of the MTP in-process model, not a bug. See upstream issue [coverlet-coverage/coverlet#1911](https://github.com/coverlet-coverage/coverlet/issues/1911) for details.
+- **.NET Framework projects that set `CopyLocalLockFileAssemblies=false` do not get the dependency exclusion manifest when published**: The `CoverletDependencyExclusions_<AssemblyName>` manifest is generated from the build's copy-local package assemblies. With `CopyLocalLockFileAssemblies=false` the build copies none, so no manifest is written, and a manifest left from an earlier build is removed from the output and publish directories. `dotnet publish` still copies the package assemblies, so coverage of a published .NET Framework test application can again include third-party assemblies that ship PDBs, as it did before the manifest existed. Builds that keep the default (`true`), test runs from the build output, and targets that emit `*.deps.json` (.NET and .NET Core) are not affected. Work around it by keeping the default, or by excluding those assemblies with `--coverlet-exclude` or a configuration file. A fix that derives the manifest from the publish output is deferred.
 
 > [!TIP]
 > **Merging coverage files from multiple test runs:**

@@ -22,9 +22,10 @@ namespace Coverlet.Core.Abstractions
 
     /// <summary>
     /// Returns the simple assembly names from managed runtime assets of non-project libraries
-    /// declared in the <c>*.deps.json</c> files located next to the test module,
-    /// including RID-specific assets. Package IDs are not used as assembly names.
-    /// These entries represent test-host infrastructure that is not yet loaded into
+    /// declared in the <c>*.deps.json</c> files or the build-time dependency exclusion manifest
+    /// (<c>CoverletDependencyExclusions_{testAssemblyName}</c>, emitted when <c>deps.json</c> is not generated)
+    /// located next to the test module, including RID-specific assets. Package IDs are not used as assembly names.
+    /// These entries represent test-host infrastructure and external dependencies that may not yet be loaded into
     /// the controller process when <see cref="GetLoadedAssemblyNames"/> is called.
     /// </summary>
     /// <param name="testModuleDirectory">Directory that contains the test module and its deps.json.</param>

@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+This unreleased entry does not change the public API; it updates Microsoft runtime, test, and build tooling dependencies, raises the minimum Microsoft.Testing.Platform and NuGet.Versioning versions this package depends on, and fixes .NET Framework dependency exclusions. The version class is undetermined until a concrete version is assigned.
+
+### Changed
+
+- Update Microsoft runtime dependencies, including System.Text.Json, to 10.0.16 for .NET 10 and .NET Standard 2.0 and 11.0.1 for .NET 11,
+- Raise the Microsoft.Testing.Platform dependency to 2.5.3, and the NuGet.Versioning dependency to 8.0.1 for .NET 10 and .NET 11 (.NET Standard 2.0 keeps NuGet.Versioning 6.14.3),
+- Update test and build tooling dependencies, including Microsoft.NET.Test.Sdk 18.13.0, xunit.v3 4.0.4, xunit.runner.visualstudio 4.0.2, Microsoft.CodeAnalysis.CSharp 5.13.0, ReportGenerator.Core 5.6.3 (.NET 11), and LinqKit.Microsoft.EntityFrameworkCore 10.1.2 (.NET 10) and 11.0.2 (.NET 11),
+- Make the coverage test helper recognize module restores through an explicit restore scope instead of matching method names in exception stack traces, which runtime inlining (Dynamic PGO) can remove and which caused intermittent `UnauthorizedAccessException` failures on .NET 10 and .NET 11,
+- Run the MTP validation tests' `dotnet` build commands without MSBuild node reuse or the MSBuild server, retry deleting stale generated solution directories, and keep any timestamped fallback directory name to the length of the preferred name, avoiding intermittent .NET Framework `FileNotFoundException` failures when generated paths reached MAX_PATH.
+
+### Fixed
+
+- Emit a build-time dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) when the SDK does not generate `deps.json` (such as on .NET Framework), and read it alongside `*.deps.json` in `ProcessAssemblyHelper`, preventing external copy-local dependencies with embedded or adjacent PDBs (such as `xunit.v3.assert`, `Microsoft.TestPlatform.CoreUtilities`, and `Microsoft.TestPlatform.PlatformAbstractions`) from contaminating .NET Framework coverage reports while preserving all direct and transitive project references, and publishing the manifest beside the test assembly; .NET Framework projects that set `CopyLocalLockFileAssemblies=false` do not get the manifest when published (see Known Limitations in the integration guide).
+
 ## [11.0.0] - 2026-11-10
 
 This major release adds .NET 11 support, removes the dedicated .NET 9 target, and incorporates upstream improvements to branch coverage and local-function instrumentation. MTP package-validation tests also prepare their own Codebelt.Coverlet.MTP package during local builds, including Visual Studio Test Explorer runs.
@@ -150,6 +166,7 @@ This is a minor release focused on the Codebelt.Coverlet.MTP fork with narrowed 
 - .vscode/settings.json configuration,
 - .devcontainer legacy configuration.
 
+[Unreleased]: https://github.com/codebeltnet/coverlet/compare/v11.0.0...HEAD
 [11.0.0]: https://github.com/codebeltnet/coverlet/compare/v10.1.2...v11.0.0
 [10.1.2]: https://github.com/codebeltnet/coverlet/compare/v10.1.1...v10.1.2
 [10.1.1]: https://github.com/codebeltnet/coverlet/compare/v10.1.0...v10.1.1

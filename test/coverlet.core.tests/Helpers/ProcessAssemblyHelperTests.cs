@@ -143,6 +143,101 @@ namespace Coverlet.Core.Tests.Helpers
         Assert.DoesNotContain(projectName, result, StringComparer.OrdinalIgnoreCase));
     }
 
+    [Fact]
+    public void WhenDepsJsonIsAbsentAndDependencyManifestExistsThenReturnsExactDependencyNames()
+    {
+      string directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+      Directory.CreateDirectory(directory);
+      try
+      {
+        File.WriteAllLines(Path.Combine(directory, "CoverletDependencyExclusions_MyTests"), [
+          "xunit.v3.assert",
+          "Microsoft.TestPlatform.CoreUtilities",
+          "Microsoft.TestPlatform.PlatformAbstractions.dll",
+          "Example.Shared.Dependency",
+          "MyTests",
+          "  ",
+          "_._",
+          "_"
+        ]);
+
+        // Unrelated test project manifest in the same directory must not leak into MyTests.
+        File.WriteAllLines(Path.Combine(directory, "CoverletDependencyExclusions_OtherTests"), [
+          "Example.Shared.Product"
+        ]);
+
+        IReadOnlyList<string> result = _sut.GetDepsJsonAssemblyNames(directory, "MyTests");
+
+        Assert.Contains("xunit.v3.assert", result, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("Microsoft.TestPlatform.CoreUtilities", result, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("Microsoft.TestPlatform.PlatformAbstractions", result, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("Example.Shared.Dependency", result, StringComparer.OrdinalIgnoreCase);
+        Assert.DoesNotContain("MyTests", result, StringComparer.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Example.Shared.Product", result, StringComparer.OrdinalIgnoreCase);
+        Assert.DoesNotContain("_._", result, StringComparer.OrdinalIgnoreCase);
+        Assert.DoesNotContain("_", result, StringComparer.OrdinalIgnoreCase);
+      }
+      finally
+      {
+        Directory.Delete(directory, recursive: true);
+      }
+    }
+
+    [Fact]
+    public void WhenDepsJsonAndDependencyManifestBothExistThenProjectLibrariesTakePrecedence()
+    {
+      string directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+      Directory.CreateDirectory(directory);
+      try
+      {
+        File.WriteAllText(Path.Combine(directory, "MyTests.deps.json"), """
+          {
+            "runtimeTarget": { "name": ".NETCoreApp,Version=v10.0" },
+            "targets": {
+              ".NETCoreApp,Version=v10.0": {
+                "MyTests/1.0.0": { "runtime": { "MyTests.dll": {} } },
+                "Example.Shared.Product/1.0.0": { "runtime": { "Example.Shared.Product.dll": {} } }
+              }
+            },
+            "libraries": {
+              "MyTests/1.0.0": { "type": "project", "serviceable": false, "sha512": "" },
+              "Example.Shared.Product/1.0.0": { "type": "project", "serviceable": false, "sha512": "" }
+            }
+          }
+          """);
+        File.WriteAllLines(Path.Combine(directory, "CoverletDependencyExclusions_MyTests"), [
+          "Example.Shared.Product",
+          "xunit.v3.assert"
+        ]);
+
+        IReadOnlyList<string> result = _sut.GetDepsJsonAssemblyNames(directory, "MyTests");
+
+        Assert.Contains("xunit.v3.assert", result, StringComparer.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Example.Shared.Product", result, StringComparer.OrdinalIgnoreCase);
+      }
+      finally
+      {
+        Directory.Delete(directory, recursive: true);
+      }
+    }
+
+    [Fact]
+    public void WhenNoDependencyManifestExistsThenReturnsEmptyList()
+    {
+      string directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+      Directory.CreateDirectory(directory);
+      try
+      {
+        IReadOnlyList<string> result = _sut.GetDepsJsonAssemblyNames(directory, "MyTests");
+
+        Assert.Empty(result);
+      }
+      finally
+      {
+        Directory.Delete(directory, recursive: true);
+      }
+    }
+
     private static IReadOnlySet<string> GetProjectRuntimeLibraryNames(string testModuleDirectory)
     {
       var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
