@@ -1238,15 +1238,47 @@ namespace Coverlet.Core.Symbols
       return CheckForSkipDisposal(methodDefinition, instructions, instruction, currentIndex) ||
              CheckForCleanup(instructions, instruction, currentIndex);
 
-      // The compiler captures an exception thrown by the body of an "await using" in a catch-all (System.Object) handler.
-      // User-written catch blocks use a specific exception type, so they can't be mistaken for it.
-      static bool IsInSynthesizedCatchAll(MethodDefinition methodDefinition, Instruction leave)
+      // The compiler captures an exception thrown by the body of an "await using" in a synthesized
+      // catch-all (System.Object) handler whose entire body stores the caught exception into a
+      // compiler-generated System.Object field before leaving:
+      //
+      //   stloc V_ex / ldarg.0 / ldloc V_ex / stfld System.Object '<>...' / leave ...
+      //
+      // A user-written bare `catch { ... }` also catches System.Object, so verifying the saved-exception
+      // capture sequence prevents it from being mistaken for compiler-generated async disposal.
+      static bool IsSynthesizedExceptionCaptureCatchAll(MethodDefinition methodDefinition, Instruction stfld, Instruction leave)
       {
+        if (stfld.OpCode != OpCodes.Stfld ||
+            !IsCompilerGeneratedField(stfld, out FieldDefinition field) ||
+            field.FieldType.FullName != "System.Object" ||
+            !field.Name.StartsWith("<>", StringComparison.Ordinal))
+        {
+          return false;
+        }
+
         foreach (ExceptionHandler handler in methodDefinition.Body.ExceptionHandlers)
         {
-          if (handler.HandlerType == ExceptionHandlerType.Catch && handler.CatchType?.FullName == "System.Object" &&
-              handler.HandlerStart is not null && leave.Offset >= handler.HandlerStart.Offset &&
-              (handler.HandlerEnd is null || leave.Offset < handler.HandlerEnd.Offset))
+          if (handler.HandlerType != ExceptionHandlerType.Catch ||
+              handler.CatchType?.FullName != "System.Object" ||
+              handler.HandlerStart is null ||
+              leave.Offset < handler.HandlerStart.Offset ||
+              (handler.HandlerEnd is not null && leave.Offset >= handler.HandlerEnd.Offset))
+          {
+            continue;
+          }
+
+          Instruction storeException = handler.HandlerStart;
+          Instruction loadThis = storeException.Next;
+          Instruction loadException = loadThis?.Next;
+
+          if (loadException is not null &&
+              loadException.Next == stfld &&
+              stfld.Next == leave &&
+              TryGetStoredLocalIndex(storeException, out int storedIndex) &&
+              loadThis.OpCode.Code is Code.Ldarg_0 or Code.Ldarg or Code.Ldarg_S &&
+              (loadThis.OpCode.Code == Code.Ldarg_0 || loadThis.Operand == methodDefinition.Body.ThisParameter) &&
+              TryGetLocalIndex(loadException, isAddress: false, out int loadedIndex) &&
+              storedIndex == loadedIndex)
           {
             return true;
           }
@@ -1341,9 +1373,7 @@ namespace Coverlet.Core.Symbols
           {
             if ((instructions[i].OpCode == OpCodes.Leave ||
                  instructions[i].OpCode == OpCodes.Leave_S) &&
-                instructions[i - 1].OpCode == OpCodes.Stfld &&
-                IsCompilerGeneratedField(instructions[i - 1], out FieldDefinition _) &&
-                IsInSynthesizedCatchAll(methodDefinition, instructions[i])
+                IsSynthesizedExceptionCaptureCatchAll(methodDefinition, instructions[i - 1], instructions[i])
                 )
             {
               return true;
