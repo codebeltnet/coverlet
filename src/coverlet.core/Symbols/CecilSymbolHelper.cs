@@ -58,7 +58,18 @@ namespace Coverlet.Core.Symbols
 
     private static bool IsCompilerGenerated(FieldDefinition fieldDefinition)
     {
-      return fieldDefinition.DeclaringType.CustomAttributes.Any(ca => ca.AttributeType.FullName == typeof(CompilerGeneratedAttribute).FullName);
+      // State machines of lambdas are nested in a display class and only the outermost type carries the attribute
+      TypeDefinition declaringType = fieldDefinition.DeclaringType;
+      while (declaringType != null)
+      {
+        if (declaringType.CustomAttributes.Any(ca => ca.AttributeType.FullName == typeof(CompilerGeneratedAttribute).FullName))
+        {
+          return true;
+        }
+        declaringType = declaringType.DeclaringType;
+      }
+
+      return false;
     }
 
     private static bool IsCompilerGeneratedField(Instruction instruction, out FieldDefinition field)
@@ -75,6 +86,16 @@ namespace Coverlet.Core.Symbols
           field = null;
           return false;
       }
+    }
+
+    // .NET 11 runtime-async methods are marked MethodImplAttributes.Async (0x2000)
+    // instead of being lowered to an IAsyncStateMachine. Mono.Cecil 0.11.6 has no
+    // named enum value for the flag, so we test the raw bit.
+    private const MethodImplAttributes RuntimeAsyncMethodImplFlag = (MethodImplAttributes)0x2000;
+
+    private static bool IsRuntimeAsyncMethod(MethodDefinition methodDefinition)
+    {
+      return (methodDefinition.ImplAttributes & RuntimeAsyncMethodImplFlag) != 0;
     }
 
     private static bool IsMoveNextInsideAsyncStateMachine(MethodDefinition methodDefinition)
@@ -241,6 +262,329 @@ namespace Coverlet.Core.Symbols
       return false;
     }
 
+    private static bool SkipDynamicCallSiteCache(Instruction branch)
+    {
+      /*
+          Dynamic call-site initialization (Release):
+
+          ldsfld    CallSite<T> <>o__N::<>p__M
+          brtrue.s  USE_SITE
+          ...       // construct binder
+          call      CallSite<T>::Create(CallSiteBinder)
+          stsfld    CallSite<T> <>o__N::<>p__M
+        USE_SITE:
+          ...
+
+          Debug branches to initialization with brfalse and uses an unconditional branch to USE_SITE.
+          The loaded and stored fields must be the same call site.
+      */
+      if (branch.Previous?.OpCode != OpCodes.Ldsfld || branch.Previous.Operand is not FieldReference field ||
+          !field.Name.StartsWith("<>p__", StringComparison.Ordinal) ||
+          !field.DeclaringType.Name.StartsWith("<>o__", StringComparison.Ordinal) ||
+          field.FieldType is not GenericInstanceType site || site.ElementType.FullName != "System.Runtime.CompilerServices.CallSite`1" ||
+          branch.Operand is not Instruction target)
+      {
+        return false;
+      }
+
+      Instruction initialization;
+      Instruction continuation;
+      if (branch.OpCode.Code is Code.Brtrue or Code.Brtrue_S)
+      {
+        initialization = branch.Next;
+        continuation = target;
+      }
+      else if (branch.OpCode.Code is Code.Brfalse or Code.Brfalse_S &&
+               branch.Next?.OpCode.Code is Code.Br or Code.Br_S && branch.Next.Operand is Instruction jump)
+      {
+        initialization = target;
+        continuation = jump;
+      }
+      else
+      {
+        return false;
+      }
+
+      bool createsCallSite = false;
+      for (Instruction current = initialization; current is not null && current.Offset < continuation.Offset; current = current.Next)
+      {
+        if (current.OpCode == OpCodes.Call && current.Operand is MethodReference method &&
+            method.Name == "Create" && method.DeclaringType is GenericInstanceType type &&
+            type.ElementType.FullName == "System.Runtime.CompilerServices.CallSite`1")
+        {
+          createsCallSite = true;
+        }
+        if (createsCallSite && current.OpCode == OpCodes.Stsfld && current.Operand is FieldReference stored &&
+            stored.FullName == field.FullName)
+        {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
+    private static bool IsAwaitSuspensionBlock(Instruction branch, out Instruction target)
+    {
+      /*
+          Await completion branches over the suspension and resume paths:
+
+          brtrue.s  COMPLETED
+          ...
+          stfld     int32 <StateMachine>::<>1__state
+          ...
+          stfld     <Awaiter> <StateMachine>::<>u__N
+          ...
+          call      <Builder>::AwaitOnCompleted<...>(...) // or AwaitUnsafeOnCompleted
+          leave     EXIT
+          ...       // resume: reload awaiter and reset state
+        COMPLETED:
+          ...
+
+          Only the state store, awaiter store and continuation registration between the branch
+          and its target are required by this helper.
+      */
+      target = branch.Operand as Instruction;
+      if (branch.OpCode.Code is not (Code.Brtrue or Code.Brtrue_S) || target is null || target.Offset <= branch.Offset)
+      {
+        return false;
+      }
+
+      bool storesState = false;
+      bool storesAwaiter = false;
+      bool registersContinuation = false;
+      for (Instruction current = branch.Next; current is not null && current.Offset < target.Offset; current = current.Next)
+      {
+        if (current.OpCode == OpCodes.Stfld && current.Operand is FieldReference field)
+        {
+          storesState |= field.Name == "<>1__state";
+          storesAwaiter |= field.Name.StartsWith("<>u__", StringComparison.Ordinal);
+        }
+        if (current.OpCode == OpCodes.Call && current.Operand is GenericInstanceMethod method &&
+            method.Name is "AwaitOnCompleted" or "AwaitUnsafeOnCompleted" && method.GenericArguments.Count == 2)
+        {
+          registersContinuation = true;
+        }
+      }
+
+      return storesState && storesAwaiter && registersContinuation;
+    }
+
+    private static bool SkipCustomAwaitCompletion(Instruction branch)
+    {
+      /*
+          A statically typed custom awaiter has the same completion check as a framework awaiter:
+
+          ldloca.s  V_awaiter                 // or ldloc for a reference awaiter
+          constrained. T                     // optional, for a generic awaiter
+          callvirt  bool Awaiter::get_IsCompleted()
+          brtrue.s  COMPLETED                // generated branch
+          ...                                // see IsAwaitSuspensionBlock
+        COMPLETED:
+          ldloca.s  V_awaiter                 // same local, possibly with intervening loads
+          constrained. T                     // optional
+          callvirt  Awaiter::GetResult()
+
+          Either member can be inherited, so their declaring types may differ. Matching the
+          receiver and completed path distinguishes the generated check from a user-written
+          condition on IsCompleted.
+      */
+      if (branch.Previous?.Operand is not MethodReference getter ||
+          branch.Previous.OpCode.Code is not (Code.Call or Code.Callvirt) || getter.Name != "get_IsCompleted" ||
+          getter.ReturnType.FullName != "System.Boolean" || getter.Parameters.Count != 0 ||
+          !IsAwaitSuspensionBlock(branch, out Instruction target))
+      {
+        return false;
+      }
+
+      Instruction checkedAwaiter = GetReceiverLoad(branch.Previous);
+      if (checkedAwaiter is null ||
+          !(TryGetLocalIndex(checkedAwaiter, isAddress: true, out int checkedIndex) ||
+            TryGetLocalIndex(checkedAwaiter, isAddress: false, out checkedIndex)))
+      {
+        return false;
+      }
+
+      // The completed path reloads the same awaiter and invokes GetResult, not user code.
+      for (Instruction current = target; current is not null && current.Offset < target.Offset + 20; current = current.Next)
+      {
+        Instruction resultReceiver = GetReceiverLoad(current);
+        if (current.OpCode.Code is Code.Call or Code.Callvirt && current.Operand is MethodReference result &&
+            result.Name == "GetResult" && result.Parameters.Count == 0 && resultReceiver is not null &&
+            (TryGetLocalIndex(resultReceiver, isAddress: true, out int resultIndex) ||
+             TryGetLocalIndex(resultReceiver, isAddress: false, out resultIndex)) && resultIndex == checkedIndex)
+        {
+          return true;
+        }
+        if (current.OpCode.FlowControl is FlowControl.Cond_Branch or FlowControl.Branch or FlowControl.Return)
+        {
+          break;
+        }
+      }
+
+      return false;
+
+      static Instruction GetReceiverLoad(Instruction call)
+      {
+        Instruction previous = call.Previous;
+        return previous?.OpCode == OpCodes.Constrained ? previous.Previous : previous;
+      }
+    }
+
+    private static bool IsDynamicAwaitCompletion(Instruction branch)
+    {
+      /*
+          Dynamic await obtains and converts IsCompleted through call sites:
+
+          ldstr     "IsCompleted"
+          ...                                // initialize and invoke dynamic call sites
+          callvirt  Func<CallSite, object, bool>::Invoke(...)
+          brtrue.s  COMPLETED                // generated completion branch
+          ...                                // store state and awaiter
+          ...                                // AwaitOnCompleted<INotifyCompletion, ...>
+          ...                                // AwaitUnsafeOnCompleted<ICriticalNotifyCompletion, ...>
+          ...                                // resume path
+        COMPLETED:
+          ...                                // dynamic GetResult call site
+
+          The helper requires both continuation forms and the GetResult call site at the target.
+      */
+      if (branch.Previous?.OpCode != OpCodes.Callvirt || branch.Previous.Operand is not MethodReference invoke ||
+          invoke.Name != "Invoke" || !invoke.DeclaringType.FullName.StartsWith("System.Func`3<System.Runtime.CompilerServices.CallSite,", StringComparison.Ordinal) ||
+          !IsAwaitSuspensionBlock(branch, out Instruction target))
+      {
+        return false;
+      }
+
+      bool safe = false;
+      bool critical = false;
+      for (Instruction current = branch.Next; current is not null && current.Offset < target.Offset; current = current.Next)
+      {
+        if (current.OpCode == OpCodes.Call && current.Operand is GenericInstanceMethod method && method.GenericArguments.Count == 2)
+        {
+          safe |= method.Name == "AwaitOnCompleted" && method.GenericArguments[0].FullName == "System.Runtime.CompilerServices.INotifyCompletion";
+          critical |= method.Name == "AwaitUnsafeOnCompleted" && method.GenericArguments[0].FullName == "System.Runtime.CompilerServices.ICriticalNotifyCompletion";
+        }
+      }
+
+      if (!safe || !critical || !IsDynamicGetResultSite(target))
+      {
+        return false;
+      }
+
+      for (Instruction current = branch.Previous; current is not null; current = current.Previous)
+      {
+        if (current.OpCode == OpCodes.Ldstr && current.Operand is string name && name == "IsCompleted")
+        {
+          return true;
+        }
+        if (current.OpCode.FlowControl is FlowControl.Return or FlowControl.Throw)
+        {
+          break;
+        }
+      }
+
+      return false;
+    }
+
+    private static bool IsDynamicGetResultSite(Instruction target)
+    {
+      /*
+          The completed dynamic-await path starts by initializing the GetResult call site:
+
+        COMPLETED:
+          ldarg.0                            // present in Debug, absent in Release
+          ldsfld    CallSite<T> <>o__N::<>p__M
+          brtrue.s  USE_SITE                 // Debug uses brfalse followed by br
+          ...
+          ldstr     "GetResult"
+          ...
+          call      CallSite<T>::Create(CallSiteBinder)
+          stsfld    CallSite<T> <>o__N::<>p__M
+        USE_SITE:
+          ...
+      */
+      Instruction load = target.OpCode.Code is Code.Ldarg_0 or Code.Ldarg or Code.Ldarg_S ? target.Next : target;
+      Instruction guard = load?.Next;
+      if (load?.OpCode != OpCodes.Ldsfld || guard is null || !SkipDynamicCallSiteCache(guard))
+      {
+        return false;
+      }
+
+      Instruction initialization = guard.OpCode.Code is Code.Brtrue or Code.Brtrue_S ? guard.Next : (Instruction)guard.Operand;
+      Instruction continuation = guard.OpCode.Code is Code.Brtrue or Code.Brtrue_S ? (Instruction)guard.Operand : (Instruction)guard.Next.Operand;
+      for (Instruction current = initialization; current is not null && current.Offset < continuation.Offset; current = current.Next)
+      {
+        if (current.OpCode == OpCodes.Ldstr && current.Operand is string name && name == "GetResult")
+        {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
+    private static bool SkipDynamicAwaitBranch(Instruction branch)
+    {
+      /*
+          In addition to the completion branch, dynamic await selects a continuation interface:
+
+          ldloc     V_awaiter
+          isinst    System.Runtime.CompilerServices.ICriticalNotifyCompletion
+          stloc     V_critical
+          ...
+          ldloc     V_critical
+          brtrue.s  CRITICAL                 // generated interface-selection branch
+          ldloc     V_awaiter
+          castclass System.Runtime.CompilerServices.INotifyCompletion
+          ...
+          call      <Builder>::AwaitOnCompleted<INotifyCompletion, ...>(...)
+          br.s      CONTINUE
+        CRITICAL:
+          ...
+          call      <Builder>::AwaitUnsafeOnCompleted<ICriticalNotifyCompletion, ...>(...)
+
+          Both local identities must agree, and the branch must lie inside a recognized dynamic
+          await completion block. Debug may store the state machine in a local before the test.
+      */
+      if (IsDynamicAwaitCompletion(branch))
+      {
+        return true;
+      }
+
+      if (branch.OpCode.Code is not (Code.Brtrue or Code.Brtrue_S) ||
+          branch.Operand is not Instruction target || branch.Next?.Next?.OpCode != OpCodes.Castclass ||
+          branch.Next.Next.Operand is not TypeReference cast || cast.FullName != "System.Runtime.CompilerServices.INotifyCompletion")
+      {
+        return false;
+      }
+
+      if (branch.Previous is null || !TryGetLocalIndex(branch.Previous, isAddress: false, out int testedIndex) ||
+          !TryGetLocalIndex(branch.Next, isAddress: false, out int awaiterIndex))
+      {
+        return false;
+      }
+
+      bool testsCriticalAwaiter = false;
+      for (Instruction current = branch.Previous.Previous; current is not null; current = current.Previous)
+      {
+        if (current.OpCode == OpCodes.Isinst && current.Operand is TypeReference type &&
+            type.FullName == "System.Runtime.CompilerServices.ICriticalNotifyCompletion" &&
+            current.Previous is not null && TryGetLocalIndex(current.Previous, isAddress: false, out int checkedAwaiterIndex) &&
+            checkedAwaiterIndex == awaiterIndex && current.Next is not null &&
+            TryGetStoredLocalIndex(current.Next, out int storedIndex) && storedIndex == testedIndex)
+        {
+          testsCriticalAwaiter = true;
+        }
+        if (current.Operand is Instruction end && end.Offset > target.Offset && IsDynamicAwaitCompletion(current))
+        {
+          return testsCriticalAwaiter;
+        }
+      }
+
+      return false;
+    }
+
     private static bool SkipLambdaCachedField(Instruction instruction)
     {
       /*
@@ -269,7 +613,7 @@ namespace Coverlet.Core.Symbols
        */
 
       Instruction current = instruction.Previous;
-      for (int instructionBefore = 2; instructionBefore > 0 && current.Previous != null; current = current.Previous, instructionBefore--)
+      for (int instructionBefore = 2; instructionBefore > 0 && current != null; current = current.Previous, instructionBefore--)
       {
         // LambdaCacheField  https://github.com/dotnet/roslyn/blob/e704ca635bd6de70a0250e34c4567c7a28fa9f6d/src/Compilers/CSharp/Portable/Symbols/Synthesized/GeneratedNameKind.cs#L31
         // https://github.com/dotnet/roslyn/blob/master/src/Compilers/CSharp/Portable/Symbols/Synthesized/GeneratedNames.cs#L145
@@ -318,7 +662,7 @@ namespace Coverlet.Core.Symbols
        */
 
       Instruction current = instruction.Previous;
-      for (int instructionBefore = 2; instructionBefore > 0 && current.Previous != null; current = current.Previous, instructionBefore--)
+      for (int instructionBefore = 2; instructionBefore > 0 && current != null; current = current.Previous, instructionBefore--)
       {
         // https://github.com/dotnet/roslyn/blob/main/src/Compilers/CSharp/Portable/Symbols/Synthesized/GeneratedNames.cs#L513
         // Cecil may surface the operand as FieldDefinition or FieldReference. Both must be handled.
@@ -503,6 +847,18 @@ namespace Coverlet.Core.Symbols
 
           int currentIndex = bodyInstructions.BinarySearch(handler.HandlerEnd, new InstructionByOffsetComparer());
 
+          // With three or more awaited catch blocks the compiler picks the handler body with a single switch
+          // instead of beq/bne.un, so its default target can't be reached:
+          //
+          // Debug:   ldarg.0 / ldfld '<>s__2' / stloc / ldloc / ldc.i4.1 / sub / switch (...)
+          // Release: ldloc.2 / ldc.i4.1 / sub / switch (...)
+          if (TryFindAwaitedCatchDispatchSwitch(methodDefinition, handlers, handler, bodyInstructions, currentIndex, out int switchOffset))
+          {
+            detectedBranches.Add(switchOffset);
+            numberOfCatchBlocks = 1;
+            continue;
+          }
+
           for (int i = 0; i < numberOfCatchBlocks; i++)
           {
             // We expect the first branch after the end of the handler to be no more than five instructions away.
@@ -520,12 +876,191 @@ namespace Coverlet.Core.Symbols
 
             currentIndex = firstBranchIndex;
           }
+
+          numberOfCatchBlocks = 1;
         }
 
         _compilerGeneratedBranchesToExclude.TryAdd(methodDefinition.FullName, [.. detectedBranches]);
       }
 
       return _compilerGeneratedBranchesToExclude[methodDefinition.FullName].Contains(instruction.Offset);
+    }
+
+    private static bool TryFindAwaitedCatchDispatchSwitch(
+      MethodDefinition methodDefinition,
+      Collection<ExceptionHandler> handlers,
+      ExceptionHandler lastHandler,
+      List<Instruction> bodyInstructions,
+      int currentIndex,
+      out int switchOffset)
+    {
+      switchOffset = 0;
+      if (currentIndex < 0 || currentIndex >= bodyInstructions.Count)
+      {
+        return false;
+      }
+
+      // A user-written switch expression or statement starting with a visible sequence point at HandlerEnd
+      // is never a compiler-generated catch dispatch.
+      if (methodDefinition.DebugInformation?.GetSequencePoint(bodyInstructions[currentIndex]) is { IsHidden: false })
+      {
+        return false;
+      }
+
+      // Debug shape: ldarg.0 / ldfld '<>s__N' / stloc V / ldloc V / ldc.i4 1 / sub / switch (...)
+      if (currentIndex + 6 < bodyInstructions.Count &&
+          bodyInstructions[currentIndex].OpCode == OpCodes.Ldarg &&
+          bodyInstructions[currentIndex].Operand == methodDefinition.Body.ThisParameter &&
+          bodyInstructions[currentIndex + 1].OpCode == OpCodes.Ldfld &&
+          bodyInstructions[currentIndex + 1].Operand is FieldReference selectorField &&
+          selectorField.Name.StartsWith("<>s__", StringComparison.Ordinal) &&
+          bodyInstructions[currentIndex + 2].OpCode == OpCodes.Stloc &&
+          bodyInstructions[currentIndex + 3].OpCode == OpCodes.Ldloc &&
+          bodyInstructions[currentIndex + 2].Operand == bodyInstructions[currentIndex + 3].Operand &&
+          bodyInstructions[currentIndex + 4].OpCode == OpCodes.Ldc_I4 &&
+          (int)bodyInstructions[currentIndex + 4].Operand == 1 &&
+          bodyInstructions[currentIndex + 5].OpCode == OpCodes.Sub &&
+          bodyInstructions[currentIndex + 6].OpCode == OpCodes.Switch &&
+          bodyInstructions[currentIndex + 6].Operand is Instruction[] debugTargets &&
+          debugTargets.Length >= 3 &&
+          HandlersAssignCatchSelectorField(handlers, lastHandler, selectorField, debugTargets.Length))
+      {
+        switchOffset = bodyInstructions[currentIndex + 6].Offset;
+        return true;
+      }
+
+      // Release shape: ldloc V / ldc.i4 1 / sub / switch (...)
+      if (currentIndex + 3 < bodyInstructions.Count &&
+          bodyInstructions[currentIndex].OpCode == OpCodes.Ldloc &&
+          bodyInstructions[currentIndex].Operand is VariableDefinition selectorLocal &&
+          !IsNamedUserLocal(methodDefinition, selectorLocal) &&
+          bodyInstructions[currentIndex + 1].OpCode == OpCodes.Ldc_I4 &&
+          (int)bodyInstructions[currentIndex + 1].Operand == 1 &&
+          bodyInstructions[currentIndex + 2].OpCode == OpCodes.Sub &&
+          bodyInstructions[currentIndex + 3].OpCode == OpCodes.Switch &&
+          bodyInstructions[currentIndex + 3].Operand is Instruction[] releaseTargets &&
+          releaseTargets.Length >= 3 &&
+          HandlersAssignCatchSelectorLocal(handlers, lastHandler, selectorLocal, releaseTargets.Length))
+      {
+        switchOffset = bodyInstructions[currentIndex + 3].Offset;
+        return true;
+      }
+
+      return false;
+    }
+
+    private static bool IsNamedUserLocal(MethodDefinition methodDefinition, VariableDefinition local)
+    {
+      if (methodDefinition.DebugInformation is not { Scope: not null } debugInfo)
+      {
+        return false;
+      }
+
+      foreach (ScopeDebugInformation scope in debugInfo.GetScopes())
+      {
+        foreach (VariableDebugInformation variable in scope.Variables)
+        {
+          if (variable.Index == local.Index &&
+              !string.IsNullOrEmpty(variable.Name) &&
+              !variable.Name.StartsWith("<>", StringComparison.Ordinal))
+          {
+            return true;
+          }
+        }
+      }
+
+      return false;
+    }
+
+    private static bool HandlersAssignCatchSelectorField(
+      Collection<ExceptionHandler> handlers,
+      ExceptionHandler lastHandler,
+      FieldReference selectorField,
+      int targetCount)
+    {
+      var assignedSelectors = new HashSet<int>();
+      foreach (ExceptionHandler candidate in handlers)
+      {
+        if (candidate.TryStart != lastHandler.TryStart || candidate.TryEnd != lastHandler.TryEnd)
+        {
+          continue;
+        }
+
+        if (candidate.HandlerType is not (ExceptionHandlerType.Catch or ExceptionHandlerType.Filter))
+        {
+          continue;
+        }
+
+        Instruction leave = GetPreviousNonNop(candidate.HandlerEnd);
+        if (leave is not { OpCode.Code: Code.Leave } || leave.Operand != lastHandler.HandlerEnd)
+        {
+          continue;
+        }
+
+        Instruction stfld = GetPreviousNonNop(leave);
+        Instruction ldc = GetPreviousNonNop(stfld);
+        if (stfld is { OpCode.Code: Code.Stfld, Operand: FieldReference writtenField } &&
+            writtenField.FullName == selectorField.FullName &&
+            ldc is { OpCode.Code: Code.Ldc_I4, Operand: int selectorValue } &&
+            selectorValue >= 1 &&
+            selectorValue <= targetCount)
+        {
+          assignedSelectors.Add(selectorValue);
+        }
+      }
+
+      return assignedSelectors.Count == targetCount;
+    }
+
+    private static bool HandlersAssignCatchSelectorLocal(
+      Collection<ExceptionHandler> handlers,
+      ExceptionHandler lastHandler,
+      VariableDefinition selectorLocal,
+      int targetCount)
+    {
+      var assignedSelectors = new HashSet<int>();
+      foreach (ExceptionHandler candidate in handlers)
+      {
+        if (candidate.TryStart != lastHandler.TryStart || candidate.TryEnd != lastHandler.TryEnd)
+        {
+          continue;
+        }
+
+        if (candidate.HandlerType is not (ExceptionHandlerType.Catch or ExceptionHandlerType.Filter))
+        {
+          continue;
+        }
+
+        Instruction leave = GetPreviousNonNop(candidate.HandlerEnd);
+        if (leave is not { OpCode.Code: Code.Leave } || leave.Operand != lastHandler.HandlerEnd)
+        {
+          continue;
+        }
+
+        Instruction stloc = GetPreviousNonNop(leave);
+        Instruction ldc = GetPreviousNonNop(stloc);
+        if (stloc is { OpCode.Code: Code.Stloc } &&
+            stloc.Operand == selectorLocal &&
+            ldc is { OpCode.Code: Code.Ldc_I4, Operand: int selectorValue } &&
+            selectorValue >= 1 &&
+            selectorValue <= targetCount)
+        {
+          assignedSelectors.Add(selectorValue);
+        }
+      }
+
+      return assignedSelectors.Count == targetCount;
+    }
+
+    private static Instruction GetPreviousNonNop(Instruction instruction)
+    {
+      Instruction current = instruction?.Previous;
+      while (current is { OpCode.Code: Code.Nop })
+      {
+        current = current.Previous;
+      }
+
+      return current;
     }
 
     private static bool SkipGeneratedBranchesForAwaitForeach(List<Instruction> instructions, Instruction instruction)
@@ -696,14 +1231,63 @@ namespace Coverlet.Core.Symbols
       }
     }
 
-    private static bool SkipGeneratedBranchesForAwaitUsing(List<Instruction> instructions, Instruction instruction)
+    private static bool SkipGeneratedBranchesForAwaitUsing(MethodDefinition methodDefinition, List<Instruction> instructions, Instruction instruction)
     {
       int currentIndex = instructions.BinarySearch(instruction, new InstructionByOffsetComparer());
 
-      return CheckForSkipDisposal(instructions, instruction, currentIndex) ||
+      return CheckForSkipDisposal(methodDefinition, instructions, instruction, currentIndex) ||
              CheckForCleanup(instructions, instruction, currentIndex);
 
-      static bool CheckForSkipDisposal(List<Instruction> instructions, Instruction instruction, int currentIndex)
+      // The compiler captures an exception thrown by the body of an "await using" in a synthesized
+      // catch-all (System.Object) handler whose entire body stores the caught exception into a
+      // compiler-generated System.Object field before leaving:
+      //
+      //   stloc V_ex / ldarg.0 / ldloc V_ex / stfld System.Object '<>...' / leave ...
+      //
+      // A user-written bare `catch { ... }` also catches System.Object, so verifying the saved-exception
+      // capture sequence prevents it from being mistaken for compiler-generated async disposal.
+      static bool IsSynthesizedExceptionCaptureCatchAll(MethodDefinition methodDefinition, Instruction stfld, Instruction leave)
+      {
+        if (stfld.OpCode != OpCodes.Stfld ||
+            !IsCompilerGeneratedField(stfld, out FieldDefinition field) ||
+            field.FieldType.FullName != "System.Object" ||
+            !field.Name.StartsWith("<>", StringComparison.Ordinal))
+        {
+          return false;
+        }
+
+        foreach (ExceptionHandler handler in methodDefinition.Body.ExceptionHandlers)
+        {
+          if (handler.HandlerType != ExceptionHandlerType.Catch ||
+              handler.CatchType?.FullName != "System.Object" ||
+              handler.HandlerStart is null ||
+              leave.Offset < handler.HandlerStart.Offset ||
+              (handler.HandlerEnd is not null && leave.Offset >= handler.HandlerEnd.Offset))
+          {
+            continue;
+          }
+
+          Instruction storeException = handler.HandlerStart;
+          Instruction loadThis = storeException.Next;
+          Instruction loadException = loadThis?.Next;
+
+          if (loadException is not null &&
+              loadException.Next == stfld &&
+              stfld.Next == leave &&
+              TryGetStoredLocalIndex(storeException, out int storedIndex) &&
+              loadThis.OpCode.Code is Code.Ldarg_0 or Code.Ldarg or Code.Ldarg_S &&
+              (loadThis.OpCode.Code == Code.Ldarg_0 || loadThis.Operand == methodDefinition.Body.ThisParameter) &&
+              TryGetLocalIndex(loadException, isAddress: false, out int loadedIndex) &&
+              storedIndex == loadedIndex)
+          {
+            return true;
+          }
+        }
+
+        return false;
+      }
+
+      static bool CheckForSkipDisposal(MethodDefinition methodDefinition, List<Instruction> instructions, Instruction instruction, int currentIndex)
       {
         // The async state machine generated for an "await using" contains a branch
         // that checks whether the call to DisposeAsync() needs to be skipped.
@@ -749,9 +1333,14 @@ namespace Coverlet.Core.Symbols
           return false;
         }
 
-        bool isFollowedByDisposeAsync = false;
+        if (currentIndex < 1)
+        {
+          return false;
+        }
 
-        if (instructions[currentIndex - 1].OpCode == OpCodes.Ldfld)
+        bool isFollowedByDisposeAsync = IsGenericDisposalGuard(instruction);
+
+        if (!isFollowedByDisposeAsync && instructions[currentIndex - 1].OpCode == OpCodes.Ldfld)
         {
           if (!IsCompilerGeneratedField(instructions[currentIndex - 1], out FieldDefinition field)) return false;
 
@@ -761,47 +1350,30 @@ namespace Coverlet.Core.Symbols
           {
             if (instructions[i].OpCode == OpCodes.Ldfld &&
                 IsCompilerGeneratedField(instructions[i], out FieldDefinition reloadedField) &&
-                field.Equals(reloadedField) &&
-                instructions[i + 1].OpCode == OpCodes.Callvirt &&
-                instructions[i + 1].Operand is MethodReference method &&
-                method.ReturnType.FullName == typeof(ValueTask).FullName &&
-                method.Name == "DisposeAsync")
+                field.Equals(reloadedField) && IsSupportedDisposalCall(instructions[i + 1]))
             {
               isFollowedByDisposeAsync = true;
               break;
             }
           }
         }
-        else if ((instructions[currentIndex - 1].OpCode == OpCodes.Ldloc ||
-                  instructions[currentIndex - 1].OpCode == OpCodes.Ldloc_S ||
-                  instructions[currentIndex - 1].OpCode == OpCodes.Ldloc_0 ||
-                  instructions[currentIndex - 1].OpCode == OpCodes.Ldloc_1 ||
-                  instructions[currentIndex - 1].OpCode == OpCodes.Ldloc_2 ||
-                  instructions[currentIndex - 1].OpCode == OpCodes.Ldloc_3) &&
-                 (instructions[currentIndex + 1].OpCode == OpCodes.Ldloc ||
-                  instructions[currentIndex + 1].OpCode == OpCodes.Ldloc_S ||
-                  instructions[currentIndex - 1].OpCode == OpCodes.Ldloc_0 ||
-                  instructions[currentIndex - 1].OpCode == OpCodes.Ldloc_1 ||
-                  instructions[currentIndex - 1].OpCode == OpCodes.Ldloc_2 ||
-                  instructions[currentIndex - 1].OpCode == OpCodes.Ldloc_3) &&
-                 instructions[currentIndex + 2].OpCode == OpCodes.Callvirt &&
-                 instructions[currentIndex + 2].Operand is MethodReference method &&
-                 method.ReturnType.FullName == typeof(ValueTask).FullName &&
-                 method.Name == "DisposeAsync")
+        else if (!isFollowedByDisposeAsync && currentIndex + 2 < instructions.Count &&
+                 TryGetLocalIndex(instructions[currentIndex - 1], isAddress: false, out int checkedIndex) &&
+                 TryGetLocalIndex(instructions[currentIndex + 1], isAddress: false, out int reloadedIndex) &&
+                 checkedIndex == reloadedIndex && IsSupportedDisposalCall(instructions[currentIndex + 2]))
         {
           isFollowedByDisposeAsync = true;
         }
 
         if (isFollowedByDisposeAsync)
         {
-          int minLeaveIndex = Math.Max(1, currentIndex - 4);
+          int minLeaveIndex = Math.Max(1, currentIndex - (instruction.Previous.OpCode == OpCodes.Box ? 5 : 4));
 
           for (int i = currentIndex - 1; i >= minLeaveIndex; --i)
           {
             if ((instructions[i].OpCode == OpCodes.Leave ||
                  instructions[i].OpCode == OpCodes.Leave_S) &&
-                instructions[i - 1].OpCode == OpCodes.Stfld &&
-                IsCompilerGeneratedField(instructions[i - 1], out FieldDefinition _)
+                IsSynthesizedExceptionCaptureCatchAll(methodDefinition, instructions[i - 1], instructions[i])
                 )
             {
               return true;
@@ -810,6 +1382,80 @@ namespace Coverlet.Core.Symbols
         }
 
         return false;
+      }
+
+      static bool IsSupportedDisposalCall(Instruction instruction) =>
+        instruction.OpCode == OpCodes.Callvirt && instruction.Operand is MethodReference method &&
+        method.Name == "DisposeAsync" && method.Parameters.Count == 0 &&
+        (method.ReturnType.FullName == typeof(ValueTask).FullName || method.ReturnType.FullName == typeof(Task).FullName);
+
+      static bool IsGenericDisposalGuard(Instruction branch)
+      {
+        Instruction box = branch.Previous;
+        Instruction checkedValue = box?.Previous;
+        if (box?.OpCode != OpCodes.Box || box.Operand is not GenericParameter genericType || checkedValue is null)
+        {
+          return false;
+        }
+
+        Instruction reload = branch.Next;
+        bool sameReceiver = false;
+        if (reload is not null && reload.OpCode.Code is Code.Ldarg_0 or Code.Ldarg or Code.Ldarg_S)
+        {
+          Instruction checkedReceiver = checkedValue.Previous;
+          sameReceiver = checkedReceiver is not null && checkedReceiver.OpCode == reload.OpCode &&
+            Equals(checkedReceiver.Operand, reload.Operand);
+          reload = reload.Next;
+        }
+
+        if (reload is null)
+        {
+          return false;
+        }
+
+        // Unconstrained or struct-constrained T: the resource is reloaded by address and called with "constrained. T".
+        // Class-constrained T: the resource is reloaded by value, boxed again and called without "constrained.".
+        bool sameFieldResource = sameReceiver && checkedValue.OpCode == OpCodes.Ldfld &&
+          IsCompilerGeneratedField(checkedValue, out FieldDefinition checkedField) &&
+          reload.Operand is FieldReference && IsCompilerGeneratedField(reload, out FieldDefinition reloadedField) &&
+          checkedField.Equals(reloadedField);
+
+        bool isLocalResource = TryGetLocalIndex(checkedValue, isAddress: false, out int checkedIndex);
+        bool byAddress = (sameFieldResource && reload.OpCode == OpCodes.Ldflda) ||
+          (isLocalResource && TryGetLocalIndex(reload, isAddress: true, out int addressIndex) && checkedIndex == addressIndex);
+        bool byValue = (sameFieldResource && reload.OpCode == OpCodes.Ldfld) ||
+          (isLocalResource && TryGetLocalIndex(reload, isAddress: false, out int valueIndex) && checkedIndex == valueIndex);
+
+        Instruction call;
+        if (byAddress)
+        {
+          Instruction constrained = reload.Next;
+          if (constrained?.OpCode != OpCodes.Constrained || !Equals(genericType, constrained.Operand))
+          {
+            return false;
+          }
+
+          call = constrained.Next;
+        }
+        else if (byValue)
+        {
+          Instruction reloadBox = reload.Next;
+          if (reloadBox?.OpCode != OpCodes.Box || !Equals(genericType, reloadBox.Operand))
+          {
+            return false;
+          }
+
+          call = reloadBox.Next;
+        }
+        else
+        {
+          return false;
+        }
+
+        return call?.OpCode == OpCodes.Callvirt &&
+          call.Operand is MethodReference method && method.DeclaringType.FullName == "System.IAsyncDisposable" &&
+          method.Name == "DisposeAsync" && method.Parameters.Count == 0 && method.ReturnType.FullName == typeof(ValueTask).FullName &&
+          branch.Operand is Instruction target && target.Offset > call.Offset;
       }
 
       static bool CheckForCleanup(List<Instruction> instructions, Instruction instruction, int currentIndex)
@@ -1117,6 +1763,7 @@ namespace Coverlet.Core.Symbols
       HashSet<Instruction> reachableInstructions = ComputeReachableInstructions(methodDefinition.Body);
 
       bool isAsyncStateMachineMoveNext = IsMoveNextInsideAsyncStateMachine(methodDefinition);
+      bool isRuntimeAsyncMethod = IsRuntimeAsyncMethod(methodDefinition);
       bool isMoveNextInsideAsyncStateMachineProlog = isAsyncStateMachineMoveNext && IsMoveNextInsideAsyncStateMachineProlog(methodDefinition);
       bool isMoveNextInsideAsyncIterator = isAsyncStateMachineMoveNext && IsMoveNextInsideAsyncIterator(methodDefinition);
 
@@ -1146,7 +1793,8 @@ namespace Coverlet.Core.Symbols
 
           if (isMoveNextInsideAsyncStateMachineProlog)
           {
-            if (SkipMoveNextPrologueBranches(instruction) || SkipIsCompleteAwaiters(instruction))
+            if (SkipMoveNextPrologueBranches(instruction) || SkipIsCompleteAwaiters(instruction) ||
+                SkipCustomAwaitCompletion(instruction) || SkipDynamicAwaitBranch(instruction) || SkipDynamicCallSiteCache(instruction))
             {
               continue;
             }
@@ -1162,12 +1810,12 @@ namespace Coverlet.Core.Symbols
             continue;
           }
 
-          if (isAsyncStateMachineMoveNext)
+          if (isAsyncStateMachineMoveNext || isRuntimeAsyncMethod)
           {
             if (SkipGeneratedBranchesForExceptionHandlers(methodDefinition, instruction, instructions) ||
                 SkipGeneratedBranchForExceptionRethrown(instructions, instruction) ||
                 SkipGeneratedBranchesForAwaitForeach(instructions, instruction) ||
-                SkipGeneratedBranchesForAwaitUsing(instructions, instruction) ||
+                SkipGeneratedBranchesForAwaitUsing(methodDefinition, instructions, instruction) ||
                 SkipGeneratedBranchesForAsyncTryFinally(instructions, instruction, methodDefinition))
             {
               continue;
@@ -1203,6 +1851,16 @@ namespace Coverlet.Core.Symbols
           }
 
           if (SkipBranchGeneratedByRelationalPattern(instruction))
+          {
+            continue;
+          }
+
+          if (SkipBranchGeneratedByDebugAssertInterpolatedMessage(instruction))
+          {
+            continue;
+          }
+
+          if (SkipRepeatedNullOrZeroCheck(methodDefinition, instructions, instruction))
           {
             continue;
           }
@@ -1851,8 +2509,160 @@ namespace Coverlet.Core.Symbols
         next = next.Next;
       }
 
-      return next is not null && next.OpCode.FlowControl == FlowControl.Branch;
+      if (next is null || next.OpCode.FlowControl != FlowControl.Branch)
+        return false;
+
+      // Only an `or` alternative shares its target with another conditional branch of the chain
+      // (the `brtrue.s` of "hello" above, or the `brfalse.s` of `null` in `text is null or "a"`).
+      // A string switch with its own arm per constant has the same shape in Debug but a distinct
+      // target, and its last comparison is the only decision between that arm and the default arm:
+      //
+      //   call  String::op_Equality         ; compare "a"
+      //   brtrue.s  -> ldc.i4.2            ; "a" => 2, the only branch of the switch
+      //   br.s -> ldc.i4.3                 ; _ => 3
+      return instruction.Operand is Instruction target &&
+        instructions.Exists(other => other != instruction &&
+          other.OpCode.FlowControl == FlowControl.Cond_Branch &&
+          other.Operand == target);
     }
+
+    // https://github.com/coverlet-coverage/coverlet/issues/2087
+    // `Debug.Assert(condition, $"...")` binds the message to Debug.AssertInterpolatedStringHandler.
+    // Its constructor receives the condition and sets the `out bool shouldAppend` argument only
+    // when the condition is false, and the compiler then emits a branch on shouldAppend around
+    // the Append calls:
+    //
+    //   ldloca     shouldAppend
+    //   call       instance void Debug/AssertInterpolatedStringHandler::.ctor(int32, int32, bool, bool&)
+    //   ldloc      shouldAppend
+    //   brfalse    <skip the Append calls>
+    //
+    // Debug builds construct the handler with `newobj` and store it before the load:
+    //
+    //   ldloca     shouldAppend
+    //   newobj     instance void Debug/AssertInterpolatedStringHandler::.ctor(int32, int32, bool, bool&)
+    //   stloc      handler
+    //   ldloc      shouldAppend
+    //   brfalse    <skip the Append calls>
+    //
+    // The formatting path runs only when the assertion fails, so a passing test suite can never
+    // cover it. The condition itself is not a branch of the method, so nothing else is hidden.
+    private static bool SkipBranchGeneratedByDebugAssertInterpolatedMessage(Instruction instruction)
+    {
+      if (instruction.OpCode.Code != Code.Brfalse && instruction.OpCode.Code != Code.Brfalse_S)
+        return false;
+
+      Instruction loadShouldAppend = instruction.Previous;
+      if (loadShouldAppend is null || !TryGetLocalIndex(loadShouldAppend, isAddress: false, out int shouldAppendIndex))
+        return false;
+
+      Instruction constructorCall = loadShouldAppend.Previous;
+      if (constructorCall is not null && IsStoreLocal(constructorCall.OpCode.Code))
+      {
+        constructorCall = constructorCall.Previous;
+      }
+
+      if (constructorCall is null ||
+          (constructorCall.OpCode.Code != Code.Call && constructorCall.OpCode.Code != Code.Newobj) ||
+          constructorCall.Operand is not MethodReference { Name: ".ctor" } constructor ||
+          constructor.DeclaringType.FullName != "System.Diagnostics.Debug/AssertInterpolatedStringHandler")
+      {
+        return false;
+      }
+
+      // The last constructor argument is the address of the same shouldAppend local.
+      Instruction loadShouldAppendAddress = constructorCall.Previous;
+      return loadShouldAppendAddress is not null &&
+             TryGetLocalIndex(loadShouldAppendAddress, isAddress: true, out int addressIndex) &&
+             addressIndex == shouldAppendIndex;
+    }
+
+    private static bool IsStoreLocal(Code code) =>
+      code is Code.Stloc or Code.Stloc_S or Code.Stloc_0 or Code.Stloc_1 or Code.Stloc_2 or Code.Stloc_3;
+
+    private static bool TryGetStoredLocalIndex(Instruction instruction, out int index)
+    {
+      index = instruction.OpCode.Code switch
+      {
+        Code.Stloc_0 => 0,
+        Code.Stloc_1 => 1,
+        Code.Stloc_2 => 2,
+        Code.Stloc_3 => 3,
+        Code.Stloc or Code.Stloc_S when instruction.Operand is VariableDefinition variable => variable.Index,
+        _ => -1
+      };
+      return index >= 0;
+    }
+
+    private static bool TryGetLocalIndex(Instruction instruction, bool isAddress, out int index)
+    {
+      index = instruction.OpCode.Code switch
+      {
+        Code.Ldloc_0 when !isAddress => 0,
+        Code.Ldloc_1 when !isAddress => 1,
+        Code.Ldloc_2 when !isAddress => 2,
+        Code.Ldloc_3 when !isAddress => 3,
+        Code.Ldloc or Code.Ldloc_S when !isAddress => ((VariableDefinition)instruction.Operand).Index,
+        Code.Ldloca or Code.Ldloca_S when isAddress => ((VariableDefinition)instruction.Operand).Index,
+        _ => -1
+      };
+
+      return index >= 0;
+    }
+
+    // https://github.com/coverlet-coverage/coverlet/issues/2080
+    // A string switch with a `null` arm, a `""` arm and another constant is lowered to two null
+    // checks of the same argument or local in a row:
+    //
+    //   ldarg.0
+    //   brfalse    <null arm>
+    //   ldarg.0
+    //   brfalse    <compare with the other constants>   // can't be taken
+    //   ldarg.0
+    //   call       instance int32 System.String::get_Length()
+    //   brfalse    <"" arm>
+    //
+    // When the second check can only be reached by falling through the first one, the value was
+    // just found to be non-zero and nothing ran in between, so its taken outcome is impossible.
+    private static bool SkipRepeatedNullOrZeroCheck(MethodDefinition methodDefinition, List<Instruction> instructions, Instruction instruction)
+    {
+      if (!IsBranchOnFalse(instruction))
+        return false;
+
+      Instruction secondLoad = instruction.Previous;
+      Instruction firstCheck = secondLoad?.Previous;
+      Instruction firstLoad = firstCheck?.Previous;
+      if (firstLoad is null || !IsBranchOnFalse(firstCheck) || !IsArgumentOrLocalLoad(secondLoad) ||
+          secondLoad.OpCode != firstLoad.OpCode || !Equals(secondLoad.Operand, firstLoad.Operand))
+      {
+        return false;
+      }
+
+      // The second load must be reachable only from the first check's fall-through.
+      foreach (Instruction other in instructions)
+      {
+        if (other.Operand == secondLoad ||
+            (other.Operand is Instruction[] targets && Array.IndexOf(targets, secondLoad) >= 0))
+        {
+          return false;
+        }
+      }
+
+      foreach (ExceptionHandler handler in methodDefinition.Body.ExceptionHandlers)
+      {
+        if (handler.TryStart == secondLoad || handler.HandlerStart == secondLoad || handler.FilterStart == secondLoad)
+          return false;
+      }
+
+      return true;
+    }
+
+    private static bool IsBranchOnFalse(Instruction instruction) =>
+      instruction.OpCode.Code is Code.Brfalse or Code.Brfalse_S;
+
+    private static bool IsArgumentOrLocalLoad(Instruction instruction) =>
+      instruction.OpCode.Code is Code.Ldarg or Code.Ldarg_S or Code.Ldarg_0 or Code.Ldarg_1 or Code.Ldarg_2 or Code.Ldarg_3 or
+        Code.Ldloc or Code.Ldloc_S or Code.Ldloc_0 or Code.Ldloc_1 or Code.Ldloc_2 or Code.Ldloc_3;
 
     // https://github.com/coverlet-coverage/coverlet/issues/1313
     // When using `is` with a relational `and` pattern (e.g. `x is >= A and <= B`) the compiler

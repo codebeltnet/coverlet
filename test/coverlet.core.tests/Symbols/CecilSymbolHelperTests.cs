@@ -7,8 +7,10 @@ using System.Reflection;
 using coverlet.tests.projectsample.netframework;
 using Coverlet.Core.Samples.Tests;
 using Coverlet.Core.Symbols;
+using Coverlet.Tests.Utils;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
+using Mono.Cecil.Rocks;
 using Xunit;
 
 namespace Coverlet.Core.Tests.Symbols
@@ -601,6 +603,222 @@ namespace Coverlet.Core.Tests.Symbols
       int branchLine = patternMatchingOrPoints[0].StartLine;
       Assert.True(branchLine > 0, "Branch points must map to a valid source line, not a compiler-generated prologue");
       Assert.All(patternMatchingOrPoints, x => Assert.Equal(branchLine, x.StartLine));
+    }
+
+    [Theory]
+    [InlineData(nameof(StringEqualitySwitch.SwitchExpression))]
+    [InlineData(nameof(StringEqualitySwitch.SwitchStatement))]
+    [InlineData(nameof(StringEqualitySwitch.SwitchExpressionWithTwoConstants))]
+    public void GetBranchPoints_StringSwitchLastComparison_Reported(string methodName)
+    {
+      // arrange
+      TypeDefinition type = _module.Types.Single(x => x.FullName == typeof(StringEqualitySwitch).FullName);
+      MethodDefinition method = type.Methods.Single(x => x.Name == methodName);
+      Instruction lastComparison = method.Body.Instructions.Last(x =>
+        x.OpCode.FlowControl == FlowControl.Cond_Branch &&
+        x.Previous.Operand is MethodReference { Name: "op_Equality" });
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.Equal(2, points.Count(x => x.Offset == lastComparison.Offset));
+    }
+
+    [Theory]
+    [InlineData(nameof(StringEqualitySwitch.NullOrConstant))]
+    [InlineData(nameof(StringEqualitySwitch.SwitchArmWithOr))]
+    public void GetBranchPoints_OrAlternativeWithSharedTarget_StillSkipped(string methodName)
+    {
+      // arrange
+      TypeDefinition type = _module.Types.Single(x => x.FullName == typeof(StringEqualitySwitch).FullName);
+      MethodDefinition method = type.Methods.Single(x => x.Name == methodName);
+      Instruction lastComparison = method.Body.Instructions.LastOrDefault(x =>
+        x.OpCode.FlowControl == FlowControl.Cond_Branch &&
+        x.Previous.Operand is MethodReference { Name: "op_Equality" });
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      if (lastComparison is null)
+      {
+        // The .NET 11 SDK returns the final op_Equality result directly for `text is null or "a"`
+        // in Release, so no comparison branch exists. Every remaining conditional branch keeps both paths.
+        int[] conditionalBranchOffsets = [.. method.Body.Instructions.Where(x => x.OpCode.FlowControl == FlowControl.Cond_Branch).Select(x => x.Offset)];
+        Assert.NotEmpty(conditionalBranchOffsets);
+        Assert.Equal(conditionalBranchOffsets.Length * 2, points.Count);
+        Assert.All(conditionalBranchOffsets, offset => Assert.Equal(2, points.Count(x => x.Offset == offset)));
+      }
+      else if (TestUtils.GetAssemblyBuildConfiguration() == BuildConfiguration.Debug)
+      {
+        Assert.DoesNotContain(points, x => x.Offset == lastComparison.Offset);
+      }
+      else
+      {
+        Assert.Equal(2, points.Count(x => x.Offset == lastComparison.Offset));
+      }
+    }
+
+    [Theory]
+    [InlineData(nameof(DelegateCacheAtMethodStart.CreateLambda))]
+    [InlineData(nameof(DelegateCacheAtMethodStart.CreateMethodGroup))]
+    [InlineData(nameof(DelegateCacheAtMethodStart.CreateGeneric))]
+    public void GetBranchPoints_Issue2081_DelegateCacheAtFirstInstruction_Ignored(string methodName)
+    {
+      // arrange
+      TypeDefinition type = _module.Types.Single(x => x.FullName == typeof(DelegateCacheAtMethodStart).FullName);
+      MethodDefinition method = type.Methods.Single(x => x.Name == methodName);
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.Equal(OpCodes.Ldsfld, method.Body.Instructions[0].OpCode);
+      Assert.Empty(points);
+    }
+
+    [Theory]
+    [InlineData(nameof(DelegateCacheAtMethodStart.FirstInstructionBranch))]
+    [InlineData(nameof(DelegateCacheAtMethodStart.FieldAtFirstInstruction))]
+    public void GetBranchPoints_Issue2081_BranchAtMethodStart_Reported(string methodName)
+    {
+      // arrange
+      TypeDefinition type = _module.Types.Single(x => x.FullName == typeof(DelegateCacheAtMethodStart).FullName);
+      MethodDefinition method = type.Methods.Single(x => x.Name == methodName);
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.Equal(2, points.Count);
+    }
+
+    [Theory]
+    [InlineData(nameof(DebugAssertInterpolation.Assert))]
+    [InlineData(nameof(DebugAssertInterpolation.AssertTwice))]
+    [InlineData(nameof(DebugAssertInterpolation.AssertWithFormattedMessage))]
+    public void GetBranchPoints_Issue2087_DebugAssertInterpolatedMessage_Ignored(string methodName)
+    {
+      // arrange
+      TypeDefinition type = _module.Types.Single(x => x.FullName == typeof(DebugAssertInterpolation).FullName);
+      MethodDefinition method = type.Methods.Single(x => x.Name == methodName);
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.Contains(method.Body.Instructions, x => x.Operand is MethodReference { Name: "Assert", DeclaringType.FullName: "System.Diagnostics.Debug" });
+      Assert.Empty(points);
+    }
+
+    [Fact]
+    public void GetBranchPoints_Issue2087_BranchNextToDebugAssert_Reported()
+    {
+      // arrange
+      TypeDefinition type = _module.Types.Single(x => x.FullName == typeof(DebugAssertInterpolation).FullName);
+      MethodDefinition method = type.Methods.Single(x => x.Name == nameof(DebugAssertInterpolation.AssertAndBranch));
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.Equal(2, points.Count);
+    }
+
+    [Theory]
+    [InlineData(nameof(StringSwitchNullCheck.Classify))]
+    [InlineData(nameof(StringSwitchNullCheck.ClassifyLocal))]
+    public void GetBranchPoints_Issue2080_RepeatedNullCheckOfStringSwitch_Ignored(string methodName)
+    {
+      // arrange
+      TypeDefinition type = _module.Types.Single(x => x.FullName == typeof(StringSwitchNullCheck).FullName);
+      MethodDefinition method = type.Methods.Single(x => x.Name == methodName);
+      Instruction[] checks = method.Body.Instructions.Where(x => x.OpCode == OpCodes.Brfalse_S).ToArray();
+      Instruction nullCheck = checks[0];
+      Instruction repeatedCheck = checks[1];
+      Instruction lengthCheck = checks[2];
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.Same(nullCheck, repeatedCheck.Previous.Previous);
+      Assert.Equal(nullCheck.Previous.OpCode, repeatedCheck.Previous.OpCode);
+      Assert.DoesNotContain(points, x => x.Offset == repeatedCheck.Offset);
+      Assert.Equal(2, points.Count(x => x.Offset == nullCheck.Offset));
+      Assert.Equal(2, points.Count(x => x.Offset == lengthCheck.Offset));
+    }
+
+    [Fact]
+    public void GetBranchPoints_Issue2080_StringSwitchWithSingleNullCheck_Reported()
+    {
+      // arrange
+      TypeDefinition type = _module.Types.Single(x => x.FullName == typeof(StringSwitchNullCheck).FullName);
+      MethodDefinition method = type.Methods.Single(x => x.Name == nameof(StringSwitchNullCheck.ClassifyWithoutEmpty));
+      Instruction nullCheck = method.Body.Instructions.Single(x => x.OpCode == OpCodes.Brfalse_S);
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.Equal(2, points.Count(x => x.Offset == nullCheck.Offset));
+    }
+
+    [Fact]
+    public void GetBranchPoints_Issue2085_AwaitedCatchDispatchSwitch_Ignored()
+    {
+      // arrange
+      MethodDefinition method = GetAwaitedCatchDispatchMoveNext(nameof(AwaitedCatchDispatch.ThreeHandlers));
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.Single(method.Body.Instructions, x => x.OpCode == OpCodes.Switch && x.Previous.OpCode == OpCodes.Sub);
+      Assert.Empty(points);
+    }
+
+    [Fact]
+    public void GetBranchPoints_Issue2085_SwitchInsideAwaitedCatch_Reported()
+    {
+      // arrange
+      MethodDefinition method = GetAwaitedCatchDispatchMoveNext(nameof(AwaitedCatchDispatch.ThreeHandlersAndSwitch));
+      Instruction dispatch = method.Body.Instructions.Single(x => x.OpCode == OpCodes.Switch && x.Previous.OpCode == OpCodes.Sub);
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.DoesNotContain(points, x => x.Offset == dispatch.Offset);
+      Assert.Equal(4, points.Count);
+    }
+
+    [Theory]
+    [InlineData(nameof(AwaitedCatchDispatch.SyncCatchFollowedBySwitch))]
+    [InlineData(nameof(AwaitedCatchDispatch.ThreeSyncCatchesFollowedBySwitch))]
+    [InlineData(nameof(AwaitedCatchDispatch.ThreeSyncCatchesFollowedByParamSwitch))]
+    public void GetBranchPoints_SyncCatchFollowedByUserSwitch_Reported(string methodName)
+    {
+      // arrange
+      MethodDefinition method = GetAwaitedCatchDispatchMoveNext(methodName);
+      Instruction userSwitch = method.Body.Instructions.Single(x => x.OpCode == OpCodes.Switch && x.Previous.OpCode == OpCodes.Sub);
+
+      // act
+      System.Collections.Generic.IReadOnlyList<BranchPoint> points = _cecilSymbolHelper.GetBranchPoints(method);
+
+      // assert
+      Assert.Equal(4, points.Count(x => x.Offset == userSwitch.Offset));
+    }
+
+    private MethodDefinition GetAwaitedCatchDispatchMoveNext(string methodName)
+    {
+      TypeDefinition type = _module.Types.Single(x => x.FullName == typeof(AwaitedCatchDispatch).FullName);
+      TypeDefinition nestedType = type.NestedTypes.Single(x => x.Name.StartsWith($"<{methodName}>"));
+      MethodDefinition method = nestedType.Methods.Single(x => x.Name == "MoveNext");
+      // Instrumenter calls SimplifyMacros before GetBranchPoints.
+      method.Body.SimplifyMacros();
+      return method;
     }
 
     #region Private Pattern Coverage Tests
