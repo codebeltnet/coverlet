@@ -127,27 +127,6 @@ namespace Coverlet.Core.CoverageSamples.Tests
       System.GC.KeepAlive(failures);
     }
 
-    public System.Threading.Tasks.Task RunBareCatchThenNullCheckAsync(bool present) => BareCatchThenNullCheckAsync(present ? new Resource() : null);
-
-    private static async System.Threading.Tasks.Task BareCatchThenNullCheckAsync<T>(T resource) where T : System.IAsyncDisposable
-    {
-      T copy = resource;
-      int failures = 0;
-      try
-      {
-        throw new System.ArgumentException("user");
-      }
-      catch
-      {
-        failures = 1;
-      }
-      if (copy is not null)
-      {
-        await copy.DisposeAsync();
-      }
-      System.GC.KeepAlive(failures);
-    }
-
     public sealed class Resource : System.IAsyncDisposable
     {
       public System.Threading.Tasks.ValueTask DisposeAsync() => throw new System.InvalidOperationException("Generic disposal");
@@ -449,6 +428,30 @@ namespace Coverlet.Core.CoverageSamples.Tests
         }
       }
       return n;
+    }
+  }
+
+  public sealed class Issue2086BareCatch
+  {
+    public System.Threading.Tasks.Task RunBareCatchThenNullCheckAsync(bool present) => BareCatchThenNullCheckAsync(present ? new Issue2086.Resource() : null);
+
+    private static async System.Threading.Tasks.Task BareCatchThenNullCheckAsync<T>(T resource) where T : System.IAsyncDisposable
+    {
+      T copy = resource;
+      int failures = 0;
+      try
+      {
+        throw new System.ArgumentException("user");
+      }
+      catch
+      {
+        failures = 1;
+      }
+      if (copy is not null)
+      {
+        await copy.DisposeAsync();
+      }
+      System.GC.KeepAlive(failures);
     }
   }
 }
