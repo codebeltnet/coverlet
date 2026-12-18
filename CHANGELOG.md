@@ -10,7 +10,7 @@ This is a minor release from 11.0.0: it adds a build-time dependency exclusion m
 
 ### Added
 
-- Emit a build-time dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) beside the test assembly when the SDK does not generate `deps.json`, such as on .NET Framework, and publish it with the test assembly so coverlet.core reads it alongside `*.deps.json` when it builds exclusion filters,
+- Emit a dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) beside the test assembly when the SDK omits `deps.json` and the build finds eligible copy-local dependencies. Publish the manifest with the test assembly when it exists. With `CopyLocalLockFileAssemblies=false`, .NET Framework builds can omit the manifest even though publish still copies package assemblies, so third-party assemblies with PDBs can appear in coverage reports. See [Known Limitations](Documentation/Coverlet.MTP.Integration.md#known-limitations) for workarounds,
 - Add DocFX sources under `.docfx/` for the public API documentation, including the site configuration, landing pages, namespace and type overview pages, and image build and publish scripts.
 
 ### Changed
