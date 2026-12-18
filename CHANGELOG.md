@@ -4,28 +4,34 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [11.1.0] - 2026-12-18
 
-This unreleased entry does not change the public API; it updates Microsoft runtime, test, and build tooling dependencies, raises the minimum Microsoft.Testing.Platform and NuGet.Versioning versions this package depends on, fixes .NET Framework dependency exclusions, and adopts upstream `coverlet.core` branch-coverage, per-sequence-point `ExcludeByFile`, and hit-count saturation fixes through `b16eec8`. The version class is undetermined until a concrete version is assigned.
+This is a minor release from 11.0.0: it adds a build-time dependency exclusion manifest for .NET Framework coverage, fixes branch-coverage detection for generated async, switch, and assertion code, updates the Microsoft.Testing.Platform and NuGet.Versioning dependencies, and adds DocFX sources for the public API documentation. The public API is unchanged apart from XML documentation comments.
+
+### Added
+
+- Emit a build-time dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) beside the test assembly when the SDK does not generate `deps.json`, such as on .NET Framework, and publish it with the test assembly so coverlet.core reads it alongside `*.deps.json` when it builds exclusion filters,
+- Add DocFX sources under `.docfx/` for the public API documentation, including the site configuration, landing pages, namespace and type overview pages, and image build and publish scripts.
 
 ### Changed
 
-- Update Microsoft runtime dependencies, including System.Text.Json, to 10.0.16 for .NET 10 and .NET Standard 2.0 and 11.0.1 for .NET 11,
-- Raise the Microsoft.Testing.Platform dependency to 2.5.3, and the NuGet.Versioning dependency to 8.0.1 for .NET 10 and .NET 11 (.NET Standard 2.0 keeps NuGet.Versioning 6.14.3),
-- Update test and build tooling dependencies, including Microsoft.NET.Test.Sdk 18.13.0, xunit.v3 4.0.4, xunit.runner.visualstudio 4.0.2, Microsoft.CodeAnalysis.CSharp 5.13.0, ReportGenerator.Core 5.6.3 (.NET 11), and LinqKit.Microsoft.EntityFrameworkCore 10.1.2 (.NET 10) and 11.0.2 (.NET 11),
-- Make the coverage test helper recognize module restores through an explicit restore scope instead of matching method names in exception stack traces, which runtime inlining (Dynamic PGO) can remove and which caused intermittent `UnauthorizedAccessException` failures on .NET 10 and .NET 11,
+- Update the Microsoft .NET 10 runtime pin from 10.0.15 to 10.0.16 and the .NET 11 pin from 11.0.0 to 11.0.1,
+- Update the Microsoft.Testing.Platform dependency from 2.5.2 to 2.5.3, and the NuGet.Versioning dependency from 7.9.0 to 8.0.1 for .NET 10 and .NET 11, keeping the 6.14.3 override for .NET Standard 2.0,
+- Update test and build tooling dependencies: Microsoft.NET.Test.Sdk from 18.11.0 to 18.13.0, xunit.v3 from 4.0.3 to 4.0.4, xunit.runner.visualstudio from 4.0.1 to 4.0.2, Microsoft.CodeAnalysis.CSharp from 5.9.0 to 5.13.0, ReportGenerator.Core 5.6.3 for .NET 11, and LinqKit.Microsoft.EntityFrameworkCore 10.1.2 for .NET 10 and 11.0.2 for .NET 11,
 - Run the MTP validation tests' `dotnet` build commands without MSBuild node reuse or the MSBuild server, retry deleting stale generated solution directories, and keep any timestamped fallback directory name to the length of the preferred name, avoiding intermittent .NET Framework `FileNotFoundException` failures when generated paths reached MAX_PATH,
 - Reduce redundant dictionary lookups while building coverage results in `coverlet.core`,
-- Require an explicit `publish-nuget` boolean workflow input (`default: false`) to run NuGet publication in `.github/workflows/ci-pipeline.yml`, so manual macOS validation dispatches cannot trigger package publication while preserving existing release guards,
-- Preserve reviewed upstream ancestry through `b16eec8` via selective merge while keeping Codebelt's narrowed package surface, dependency pins, and `.NET Framework` exclusion behavior intact.
+- Require an explicit `publish-nuget` boolean workflow input (`default: false`) to run NuGet publication in `.github/workflows/ci-pipeline.yml`, so manual macOS validation dispatches cannot trigger package publication while preserving the existing release guards.
 
 ### Fixed
 
-- Emit a build-time dependency exclusion manifest (`CoverletDependencyExclusions_<AssemblyName>`) when the SDK does not generate `deps.json` (such as on .NET Framework), and read it alongside `*.deps.json` in `ProcessAssemblyHelper`, preventing external copy-local dependencies with embedded or adjacent PDBs (such as `xunit.v3.assert`, `Microsoft.TestPlatform.CoreUtilities`, and `Microsoft.TestPlatform.PlatformAbstractions`) from contaminating .NET Framework coverage reports while preserving all direct and transitive project references, and publishing the manifest beside the test assembly; .NET Framework projects that set `CopyLocalLockFileAssemblies=false` do not get the manifest when published (see Known Limitations in the integration guide),
+- Exclude copy-local dependencies from .NET Framework coverage reports by reading the dependency exclusion manifest alongside `*.deps.json`, so external dependencies with embedded or adjacent PDBs, such as `xunit.v3.assert`, no longer contaminate coverage while direct and transitive project references are preserved,
 - Count branch hits on executed edges instead of shared jump targets in `Instrumenter`, preventing branches that share a destination from being credited with arrivals from unrelated paths or unexecuted lines,
-- Apply `ExcludeByFile` per sequence point instead of per method, so partial-class constructors and methods spanning multiple source documents exclude generated files without dropping hand-written initializers or leaking excluded lines into coverage reports,
-- Skip compiler-generated branches for runtime-async catch flags, first-instruction delegate caches, `Debug.Assert` interpolated messages, repeated string-switch null checks, awaited catch dispatch switches, async disposal, async lambdas, and `await` state-machine transitions while keeping the final string-switch comparison, user-written switches after synchronous catches, and user null checks after bare `catch` blocks as reported branch points,
-- Saturate merged line and branch hit counts at `int.MaxValue` in `Coverage` and `CoverageResult.Merge` so high hit counts no longer overflow to negative values.
+- Apply `ExcludeByFile` per sequence point instead of per method, so partial-class constructors and methods spanning multiple source documents exclude generated files without dropping hand-written initializers,
+- Saturate merged line and branch hit counts at `int.MaxValue` in `Coverage` and `CoverageResult.Merge`, so high hit counts no longer overflow to negative values,
+- Skip compiler-generated branches for runtime-async catch flags, first-instruction delegate caches, `Debug.Assert` interpolated messages, repeated string-switch null checks, and the selector switch that dispatches awaited catch blocks, so these branches are no longer reported as missed,
+- Keep the last string switch comparison as a branch point, so the decision between that arm and the default arm is still measured,
+- Recognize Task- and ValueTask-based async disposal guards, and keep user-written null checks after bare `catch` blocks as branch points,
+- Find the compiler-generated attribute on the outermost declaring type of lambda state machines, so their fields are recognized as compiler-generated.
 
 ## [11.0.0] - 2026-11-10
 
@@ -173,7 +179,7 @@ This is a minor release focused on the Codebelt.Coverlet.MTP fork with narrowed 
 - .vscode/settings.json configuration,
 - .devcontainer legacy configuration.
 
-[Unreleased]: https://github.com/codebeltnet/coverlet/compare/v11.0.0...HEAD
+[11.1.0]: https://github.com/codebeltnet/coverlet/compare/v11.0.0...v11.1.0
 [11.0.0]: https://github.com/codebeltnet/coverlet/compare/v10.1.2...v11.0.0
 [10.1.2]: https://github.com/codebeltnet/coverlet/compare/v10.1.1...v10.1.2
 [10.1.1]: https://github.com/codebeltnet/coverlet/compare/v10.1.0...v10.1.1
